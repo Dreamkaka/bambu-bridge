@@ -44,6 +44,9 @@
 .tool-mount-status { grid-column: 1 / -1; margin: 0; }
 .ams-environment { margin: 0 0 0.5rem; padding: 0; list-style: none; }
 .ams-environment li { display: flex; flex-wrap: wrap; gap: 0.15rem 0.7rem; padding-block: 0.25rem; border-bottom: 1px solid var(--ef-rule); }
+.hud .fan-readings { margin-top: 0.35rem; }
+.hud .fan-readings li { padding-block: 0.3rem; }
+.hud .fan-readings .ef-field { font-variant-numeric: tabular-nums; }
 .job-progress { display: flex; align-items: center; gap: 1rem; padding-block: 0.9rem; }
 .job-progress .ef-progress { flex: 1; }
 .job-progress .ef-progress i { --cells: 20; }

@@ -74,6 +74,8 @@ Linux：
 
 连接 `ws://localhost:8080/api/v1/ws` 后等待首帧 `{"event":"ready","payload":{}}`，再读 `/status` 和 `/printers`，并刷新当前关注的设备。事件包括 `printer_status`（按 `dev_id`、`source` 过滤，`report` 可能只是增量）、`account_changed`、`login_result`、`cloud_connection`、`lan_connection`（`status:0` 表示已连接）。不重放历史，不因连接 WebSocket 增删 MQTT 订阅。断线后将旧设备状态标记为未确认，重连后重新读取和刷新。相机仍用现有 HTTP 接口。
 
+概览的打印阶段优先取 `report.stg_cur`（`0` 表示正在打印），不要让缓存中的 `mc_print_stage` 覆盖它。没有当前阶段字段的旧上报才回退到 `mc_print_stage`；已报告正数层数或进度时，概览使用「打印中」，避免显示残留的准备阶段。暂停、结束等状态以 `report.gcode_state` 为准。
+
 浏览器界面在 [`web/`](../web/)。`--web-api` 时，若当前工作目录、可执行文件所在目录，或其上一级目录中存在 `web/dist/index.html`（在 `web/` 里执行 `npm run build`），`GET /` 返回这个界面；查询里带 `ticket` 时仍走登录回调。开发时在 `web/` 执行 `npm run dev`，由 Vite 把 `/api`、`/camera.jpg`、`/camera.ts`、`/camera.html` 和 `/camera` 转发到 `http://127.0.0.1:8080`（可用环境变量 `BAMBU_BRIDGE` 改目标）。转发会改写 `Host` 与 `Origin`，否则本机接口会拒绝。Vite 只监听 `127.0.0.1`。
 
 界面有四页。「概览」是环形状态台：外环按任务百分比绘制，中间的层叠按当前层／总层数绘制，不是模型预览或喷头实时位置；左右是温度、耗材槽和打印机。「数据」展示所选设备、所选通道的读数、温度曲线、画面，以及非敏感上报字段，可按名称、路径或读数搜索，左右翻页。点数值旁的走势按钮可看近期实际样本；历史仅保留在当前页面内，单个样本不会画成走势，断线后的缓存标为未确认。「文件」按存储和类型列出打印机里的文件并下载，打开页面或切换分类时自动读取。「设置」用来登录、切换云端或局域网，并填写局域网地址和画面协议。

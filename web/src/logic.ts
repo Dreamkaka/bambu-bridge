@@ -239,7 +239,11 @@ const STAGES: Record<number, string> = {
 };
 
 const SPEED: Record<number, string> = { 1: '静音', 2: '标准', 3: '运动', 4: '狂暴' };
-const AIR: Record<number, string> = { 0: '冷却', 1: '加热', 2: '激光' };
+const AIR: Record<number, string> = { 0: '冷却', 1: '加热内循环', 2: '排风', 3: '全速冷却' };
+
+export function airductModeLabel(value: number | null): string | null {
+  return value == null ? null : AIR[value] ?? null;
+}
 const HUMID: Record<number, string> = { 1: '最干', 2: '较干', 3: '适中', 4: '较湿', 5: '最湿' };
 
 const HOME: [number, string][] = [
@@ -351,7 +355,7 @@ const LEAVES: Record<string, string> = {
   mc_print_stage: '打印阶段',
   mc_print_sub_stage: '打印子阶段',
   stg: '阶段队列',
-  stg_cur: '当前阶段序号',
+  stg_cur: '当前打印阶段',
   queue_number: '队列序号',
   wifi_signal: '无线信号',
   nozzle_diameter: '喷嘴直径',
@@ -439,6 +443,24 @@ export function gcodeLabel(value: string): string | null {
 export function stageLabel(value: number | null): string | null {
   if (value == null || !Number.isInteger(value)) return null;
   return STAGES[value] ?? null;
+}
+
+export function printPhaseLabel(report: Record<string, Json>): string | null {
+  const state = str(report.gcode_state)?.trim().toUpperCase() ?? '';
+  const stateLabel = gcodeLabel(state);
+  // A pause, completion or other non-running state outranks cached step codes.
+  if (stateLabel && state !== 'RUNNING' && state !== 'PREPARE' && state !== 'INIT') return stateLabel;
+
+  // Studio uses stg_cur for the current step. In particular, 0 means printing.
+  const current = num(report.stg_cur);
+  if (current !== null && Number.isInteger(current)) {
+    return (current >= 0 && current !== 255 ? stageLabel(current) : null) ?? stateLabel;
+  }
+
+  // Legacy reports may retain a preparation step after the layers have started.
+  if (state === 'RUNNING' && ((num(report.layer_num) ?? 0) > 0 || (num(report.mc_percent) ?? 0) > 0)) return stateLabel;
+  const legacy = num(report.mc_print_stage);
+  return (legacy !== null && legacy >= 0 && legacy !== 255 ? stageLabel(legacy) : null) ?? stateLabel;
 }
 
 export function trayPlace(raw: string): string | null {
@@ -539,7 +561,7 @@ export function annotate(path: string, value: Json): { kind: 'unit' | 'text'; te
     const label = gcodeLabel(value);
     return label ? { kind: 'text', text: label } : null;
   }
-  if (leaf === 'mc_print_stage') {
+  if (leaf === 'mc_print_stage' || leaf === 'stg_cur') {
     const label = stageLabel(numeric);
     return label ? { kind: 'text', text: label } : null;
   }
@@ -607,7 +629,10 @@ export function annotate(path: string, value: Json): { kind: 'unit' | 'text'; te
     if (leaf === 'ipcam_dev' && value === '1') return { kind: 'text', text: '有' };
     if (leaf === 'ipcam_dev' && value === '0') return { kind: 'text', text: '无' };
   }
-  if (norm.includes('airduct') && numeric != null && AIR[numeric]) return { kind: 'text', text: AIR[numeric] };
+  if (norm.endsWith('airduct.modeCur') || norm.endsWith('airduct.modeList.modeId')) {
+    const label = airductModeLabel(numeric);
+    return label ? { kind: 'text', text: label } : null;
+  }
   if (leaf === 'current_liveview' && numeric != null) {
     const cameras: Record<number, string> = { 4: '主相机', 5: '俯视相机' };
     return cameras[numeric] ? { kind: 'text', text: cameras[numeric] } : null;

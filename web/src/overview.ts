@@ -4,6 +4,7 @@ import { mountCamera } from './camera';
 import { askStop } from './dialog';
 import { esc } from './html';
 import {
+  airductModeLabel,
   clock,
   colorHex,
   gcodeLabel,
@@ -12,13 +13,12 @@ import {
   num,
   obj,
   percentText,
-  present,
-  stageLabel,
+  printPhaseLabel,
   str,
   trayPlace,
   type Json,
 } from './logic';
-import { amsEnvironment, mountedTools, rackToolLabel, toolAddress } from './overview-hardware';
+import { amsEnvironment, coolingFans, mountedTools, rackToolLabel, toolAddress } from './overview-hardware';
 import { store } from './store';
 
 let busy = '';
@@ -171,21 +171,10 @@ function toolMarkup(report: { [key: string]: Json }): string {
   return `<div class="tool-cell"><b>喷嘴</b><strong>${t ?? '—'} ℃</strong><span>${size == null ? '—' : `${size} mm`}</span><small>目标 ${target ?? '—'} ℃</small><button class="inspect" type="button" data-path="nozzle_temper">字段</button></div>`;
 }
 
-function fanMarkup(report: { [key: string]: Json }): string {
-  const fans: [string, Json | undefined][] = [
-    ['喉管风扇', report.heatbreak_fan_speed],
-    ['部件冷却', report.cooling_fan_speed],
-    ['辅助风扇', report.big_fan1_speed],
-    ['腔体风扇', report.big_fan2_speed],
-  ];
-  const rows = fans.filter(([, value]) => value != null).map(([name, value]) => `<li><span>${name}</span><span class="ef-field">${esc(String(value))}</span></li>`);
-  const parts = obj(obj(report.device)?.airduct)?.parts;
-  if (Array.isArray(parts)) for (const part of parts) {
-    const item = obj(part);
-    if (!item || num(item.id) == null) continue;
-    rows.push(`<li><span>风道 ${num(item.id)}</span><span class="ef-field">状态 ${num(item.state) ?? '—'} / 目标 ${num(item.tar_state) ?? '—'}</span></li>`);
-  }
-  return rows.length ? `<ul class="ef-ledger">${rows.join('')}</ul>` : '<p class="ef-empty">风扇转速还没有上报。</p>';
+function fanMarkup(report: Record<string, Json>, productName?: string, modelName?: string): string {
+  const readings = coolingFans(report, productName, modelName);
+  if (!readings.length) return '<p class="ef-empty">还没有可显示的风扇读数。</p>';
+  return `<ul class="fan-readings ef-ledger" aria-label="风扇监控">${readings.map(({label, percent}) => `<li><span>${label}</span><span class="ef-field">${percent}%</span></li>`).join('')}</ul>`;
 }
 
 function bridgeMarkup(wifi: string, when: string): string {
@@ -248,7 +237,7 @@ function paint() {
   const chamberTarget = ctc?.target ?? num(report.chamber_target_temper);
   const remain = num(report.mc_remaining_time);
   const job = str(report.subtask_name) || (str(report.gcode_file) ? (str(report.gcode_file) ?? '').split('/').pop() || '' : '');
-  const stage = stageLabel(num(report.mc_print_stage));
+  const stage = printPhaseLabel(report);
   const speed = num(report.spd_lvl);
   const speedName = speed === 1 ? '静音' : speed === 2 ? '标准' : speed === 3 ? '运动' : speed === 4 ? '狂暴' : '';
   const wifi = str(report.wifi_signal) ?? '';
@@ -288,14 +277,15 @@ function paint() {
   bindText(root, 'chamber-target', chamberTarget == null ? '目标还没有上报' : `目标 ${chamberTarget} ℃`);
   const chamberPath = root.querySelector<HTMLButtonElement>('[data-bind="chamber-path"]');
   if (chamberPath) chamberPath.textContent = chamberPath.dataset.path = ctc ? 'device.ctc.info.temp' : 'chamber_temper';
-  const duct = num(obj(device?.airduct)?.modeCur);
+  const duct = airductModeLabel(num(obj(device?.airduct)?.modeCur));
   const ductEl = root.querySelector('[data-bind="airduct"]');
   if (ductEl instanceof HTMLElement) {
     ductEl.hidden = duct == null;
-    if (duct != null) ductEl.textContent = `风道 / ${present('device.airduct.modeCur', duct)}`;
+    if (duct != null) ductEl.textContent = `风道模式 / ${duct}`;
   }
   bindText(root, 'tray', tray ? trayPlace(tray) ?? tray : '当前槽还没有上报');
-  bindHtml(root, 'fans', fanMarkup(report));
+  const printer = store.printers.find(item => item.dev_id === store.prefs.devId);
+  bindHtml(root, 'fans', fanMarkup(report, printer?.dev_product_name, printer?.dev_model_name));
   const bridgePanel = root.querySelector('[data-bind="bridge"]');
   const detailsOpen = bridgePanel?.querySelector('details')?.open;
   const bridgeHtml = bridgeMarkup(wifi, cache?.at ? clock(cache.at) : '还没有上报时间');

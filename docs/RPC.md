@@ -635,6 +635,12 @@ PA / 流量校准字段较多，直接对照 OrcaSlicer `DeviceManager.cpp` 里 
 {"print":{"command":"set_airduct","modeId":0,"submode":0,"sequence_id":"1"}}
 ```
 
+[Open Bamboo Networking](https://github.com/ClusterM/open-bamboo-networking/blob/master/research/12.01.04-fields-device.md) 转发 `print.push_status`，不生成风扇清单。概览从 `print.device.airduct.parts[]` 读取数据：`id` 的低 4 位区分风扇与风门，位 4–11 是风扇通道，`state` 的低 8 位是当前百分比。`func` 不是通道编号。参见 [Bambu Studio 风扇解析](https://github.com/bambulab/BambuStudio/blob/master/src/slic3r/GUI/DeviceCore/DevFan.cpp)和[风扇面板](https://github.com/bambulab/BambuStudio/blob/master/src/slic3r/GUI/Widgets/FanControl.cpp)。
+
+概览按设备实际报告的通道显示风扇。仅在机型可识别时，按 Studio 配置应用模式相关的名称：[H3C / N10](https://github.com/bambulab/BambuStudio/blob/master/resources/printers/N10.json) 的 2 号在右、10 号在左，15 号为腔体风扇；[X2D / N6](https://github.com/bambulab/BambuStudio/blob/master/resources/printers/N6.json) 的 2 号在左、10 号在右，右侧用途还取决于子模式；[P2S / N7](https://github.com/bambulab/BambuStudio/blob/master/resources/printers/N7.json) 的 2 号在加热模式下用于过滤；[P3C / N11](https://github.com/bambulab/BambuStudio/blob/master/resources/printers/N11.json) 的 3 号可由排风切换为过滤。
+
+H2C、H2D 和没有专属配置的机型使用通用通道名称，不猜测左右；没有 `parts` 的旧上报使用 `fan_gear` 或独立风扇档位。不会按机型补齐未上报的通道，已确认通道的 `0%` 会保留。内部散热和风门的原始字段仍可在数据页查看；`airduct.modeCur` 单独显示为风道模式。
+
 ---
 
 ## 10. 方法速查
