@@ -1,0 +1,76 @@
+@media (prefers-reduced-motion: no-preference) {
+  :root.ef-theming::view-transition-old(root) { z-index: 1; }
+  :root.ef-theming::view-transition-new(root) {
+    z-index: 2;
+    animation: bridge-theme-reveal var(--theme-duration) var(--ef-mech) both;
+  }
+  :root.ef-theming::view-transition { pointer-events: none; }
+  :root.ef-theming::view-transition-group(root) { animation: none; }
+  @keyframes bridge-theme-reveal {
+    from { clip-path: circle(0 at var(--theme-origin)); }
+    to { clip-path: circle(var(--theme-radius) at var(--theme-origin)); }
+  }
+
+  .ef :is(button, .ef-cmdbar a, summary):not(:disabled) {
+    transition: translate 100ms var(--ef-mech);
+  }
+  .ef :is(button, .ef-cmdbar a, summary):not(:disabled):active { translate: 0 1px; }
+  .ef .ef-btn:not(:disabled) { transition: color 120ms var(--ef-ease), translate 100ms var(--ef-mech); }
+  .ef .ef-btn:active:not(:disabled) { transform: none; }
+  .ef .ef-btn[aria-busy='true']::before { transform: translateX(-101%); }
+  .ef :is(.ef-chip, .dt-button)[aria-busy='true'] {
+    background-image: var(--ef-hatch);
+    cursor: progress;
+  }
+
+  @supports (transition-behavior: allow-discrete) {
+    .ef dialog:is(.ef-dialog, .files-confirm, .dt-drawer, .files-drawer) {
+      --dialog-in: 280ms;
+      --dialog-out: 180ms;
+      --dialog-clip: inset(0 0 100% 0);
+      --dialog-shift: none;
+      opacity: 0;
+      clip-path: var(--dialog-clip);
+      transform: var(--dialog-shift);
+      transition: opacity var(--dialog-out) var(--ef-mech), clip-path var(--dialog-out) var(--ef-mech),
+        transform var(--dialog-out) var(--ef-mech), display var(--dialog-out) allow-discrete,
+        overlay var(--dialog-out) allow-discrete;
+    }
+    .ef dialog:is(.dt-drawer, .files-drawer) {
+      --dialog-in: 360ms;
+      --dialog-out: 240ms;
+      --dialog-clip: inset(0);
+      --dialog-shift: translateX(100%);
+    }
+    .ef dialog:is(.ef-dialog, .files-confirm, .dt-drawer, .files-drawer)[open] {
+      animation: none;
+      opacity: 1;
+      clip-path: inset(0);
+      transform: none;
+      transition-duration: var(--dialog-in);
+    }
+    .ef .ef-dialog[open] > * { animation: none; }
+    .ef dialog:is(.ef-dialog, .files-confirm, .dt-drawer, .files-drawer)::backdrop {
+      opacity: 0;
+      transition: opacity 160ms var(--ef-mech), display 160ms allow-discrete, overlay 160ms allow-discrete;
+    }
+    .ef dialog:is(.ef-dialog, .files-confirm, .dt-drawer, .files-drawer)[open]::backdrop {
+      animation: none;
+      opacity: 1;
+      transition-duration: 200ms;
+    }
+    @starting-style {
+      .ef dialog:is(.ef-dialog, .files-confirm, .dt-drawer, .files-drawer)[open] {
+        opacity: 0;
+        clip-path: var(--dialog-clip);
+        transform: var(--dialog-shift);
+      }
+      .ef dialog:is(.ef-dialog, .files-confirm, .dt-drawer, .files-drawer)[open]::backdrop { opacity: 0; }
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ef .ef-btn:active:not(:disabled) { transform: none; }
+  :root::view-transition-group(*), :root::view-transition-old(*), :root::view-transition-new(*) { animation: none !important; }
+}

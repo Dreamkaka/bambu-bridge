@@ -18,6 +18,7 @@ import {
   trayPlace,
   type Json,
 } from './logic';
+import { cancelMotion, moveTool, revealNotice } from './motion';
 import { amsEnvironment, coolingFans, mountedTools, rackToolLabel, toolAddress } from './overview-hardware';
 import { store } from './store';
 
@@ -26,6 +27,8 @@ let notice = '';
 let flag = '注意';
 let rootEl: HTMLElement | null = null;
 let sideSig = '';
+let toolContext = '';
+let toolHtml = '';
 let stick = true;
 let eventFilter: 'all' | 'status' | 'link' = 'all';
 
@@ -160,7 +163,10 @@ function toolMarkup(report: { [key: string]: Json }): string {
       const color = colorHex(item.color_m ?? null);
       const path = `device.${group}.info[${index}].temp`;
       const clamped = group === 'nozzle' && mounted.has(index);
-      return [`<div class="tool-cell"${color ? ` style="--material:${color}"` : ''}><b>${label}</b>${clamped ? '<small class="ef-state is-alert tool-clamped">已夹取</small>' : ''}<strong>${temp?.current ?? '—'} ℃</strong><span>${size == null ? '—' : `${size} mm`}</span><small>${esc(str(item.type) || '')}</small><button class="inspect" type="button" data-path="${path}">字段</button></div>`];
+      const position = num(item.id);
+      const racked = group === 'nozzle' && position !== null && Number.isInteger(position) && position >= 0x10 && position < 0x20;
+      const identity = addr === null ? '' : ` data-tool-address="${addr}" data-position="${clamped ? 'mounted' : racked ? 'rack' : 'unknown'}"`;
+      return [`<div class="tool-cell"${identity}${color ? ` style="--material:${color}"` : ''}><b>${label}</b>${clamped ? '<small class="ef-state is-alert tool-clamped">已夹取</small>' : ''}<strong>${temp?.current ?? '—'} ℃</strong><span>${size == null ? '—' : `${size} mm`}</span><small>${esc(str(item.type) || '')}</small><button class="inspect" type="button" data-path="${path}">字段</button></div>`];
     });
     if (slots.length) {
       const status = empty ? '未夹取工具头' : mounted.size === 0 ? '夹取状态未上报' : '';
@@ -169,6 +175,55 @@ function toolMarkup(report: { [key: string]: Json }): string {
   }
   const t = num(report.nozzle_temper), size = num(report.nozzle_diameter), target = num(report.nozzle_target_temper);
   return `<div class="tool-cell"><b>喷嘴</b><strong>${t ?? '—'} ℃</strong><span>${size == null ? '—' : `${size} mm`}</span><small>目标 ${target ?? '—'} ℃</small><button class="inspect" type="button" data-path="nozzle_temper">字段</button></div>`;
+}
+
+function paintTools(root: HTMLElement, report: Record<string, Json>, confirmed: boolean) {
+  const rack = root.querySelector<HTMLElement>('[data-bind="tools"]');
+  if (!rack) return;
+  const context = confirmed ? `${store.prefs.source}:${store.prefs.devId}` : '';
+  const continuous = context !== '' && context === toolContext;
+  toolContext = context;
+  if (!continuous) rack.querySelectorAll('.tool-cell, .tool-clamped').forEach(cancelMotion);
+  const html = toolMarkup(report);
+  if (html === toolHtml) return;
+  toolHtml = html;
+
+  const old = new Map<string, HTMLElement>();
+  rack.querySelectorAll<HTMLElement>('[data-tool-address]').forEach(cell => old.set(cell.dataset.toolAddress!, cell));
+  const next = document.createElement('template');
+  next.innerHTML = html;
+  let cursor = rack.firstElementChild;
+  for (const item of Array.from(next.content.children)) {
+    const address = (item as HTMLElement).dataset.toolAddress;
+    const cell = address === undefined ? undefined : old.get(address);
+    const pos = (item as HTMLElement).dataset.position;
+    const previous = cell?.dataset.position;
+    if (cell) {
+      old.delete(address!);
+      cell.style.cssText = (item as HTMLElement).style.cssText;
+      cell.dataset.position = pos!;
+      // Keep the animated cell alive while temperatures change in later reports.
+      if (previous === pos && cell.children.length === item.children.length) {
+        const incoming = item.children;
+        Array.from(cell.children).forEach((child, i) => {
+          if (child.textContent !== incoming[i].textContent) child.textContent = incoming[i].textContent;
+          if (child.hasAttribute('data-path')) child.setAttribute('data-path', incoming[i].getAttribute('data-path')!);
+        });
+      } else cell.replaceChildren(...Array.from(item.children));
+    }
+    const node = cell ?? item;
+    if (node !== cursor) rack.insertBefore(node, cursor);
+    cursor = node.nextElementSibling;
+    if (cell && continuous && ((previous === 'rack' && pos === 'mounted') || (previous === 'mounted' && pos === 'rack'))) {
+      moveTool(cell, pos === 'mounted');
+    }
+  }
+  while (cursor) {
+    const node = cursor;
+    cursor = node.nextElementSibling;
+    cancelMotion(node);
+    node.remove();
+  }
 }
 
 function fanMarkup(report: Record<string, Json>, productName?: string, modelName?: string): string {
@@ -268,7 +323,7 @@ function paint() {
   bindText(root, 'layers', layer == null && total == null ? '—' : `${layer ?? '—'} / ${total ?? '—'}`);
   bindText(root, 'stage', stage || '—');
   bindText(root, 'speed', speedName ? `${speedName}${num(report.spd_mag) != null ? ` / ${num(report.spd_mag)}%` : ''}` : '—');
-  bindHtml(root, 'tools', toolMarkup(report));
+  paintTools(root, report, !!cache?.confirmed && store.link === 'live');
   bindText(root, 'bed', bed == null ? '无' : String(Math.round(bed * 10) / 10));
   bindText(root, 'bed-target', bedTarget == null ? '目标还没有上报' : `目标 ${bedTarget} ℃`);
   const chamberBlock = root.querySelector('[data-bind="chamber-block"]');
@@ -307,19 +362,27 @@ function paint() {
   const codes = (Array.isArray(report.hms) ? report.hms : []).map(hmsCode).filter((code): code is string => !!code);
   const hms = root.querySelector('[data-bind="hms"]');
   if (hms instanceof HTMLElement) {
+    const appeared = hms.hidden && codes.length > 0;
     hms.hidden = codes.length === 0;
     hms.textContent = codes.length
       ? `${codes.slice(0, 6).join(' / ')}${codes.length > 6 ? `，其余 ${codes.length - 6} 条` : ''}`
       : '';
+    if (appeared) revealNotice(hms);
   }
   const stale = root.querySelector('[data-bind="stale"]');
-  if (stale instanceof HTMLElement) stale.hidden = !cache || cache.confirmed;
+  if (stale instanceof HTMLElement) {
+    const appeared = stale.hidden && !!cache && !cache.confirmed;
+    stale.hidden = !cache || cache.confirmed;
+    if (appeared) revealNotice(stale);
+  }
   const note = root.querySelector('[data-bind="notice"]');
   if (note instanceof HTMLElement) {
     const text = notice || store.problem;
+    const changed = text && (note.hidden || note.textContent !== text);
     note.hidden = !text;
     note.dataset.flag = notice ? flag : '出错';
     note.textContent = text;
+    if (changed) revealNotice(note);
   }
 
   const light = lightOf(report);
@@ -447,6 +510,8 @@ function onClick(ev: Event) {
 export function mountOverview(root: HTMLElement): () => void {
   rootEl = root;
   sideSig = '';
+  toolContext = '';
+  toolHtml = '';
   notice = '';
   root.innerHTML = `
     <div class="hud">
@@ -555,6 +620,7 @@ export function mountOverview(root: HTMLElement): () => void {
   paint();
   return () => {
     unsub();
+    root.querySelectorAll('.tool-cell, .tool-clamped, .ef-notice').forEach(cancelMotion);
     releaseCamera();
     root.removeEventListener('click', onClick);
     rootEl = null;

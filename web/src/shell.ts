@@ -3,6 +3,7 @@ import { esc } from './html';
 import { mountData } from './data';
 import { mountFiles } from './files';
 import { mountOverview } from './overview';
+import { playMotion, wireTheme } from './motion';
 import { mountSettings } from './settings';
 import { store } from './store';
 
@@ -104,12 +105,18 @@ function show() {
   const root = document.querySelector('#app');
   if (!(root instanceof HTMLElement)) return;
   if (name !== current) {
+    const navigating = current !== '';
     destroy();
     current = name;
     if (name === 'data') destroy = mountData(root);
     else if (name === 'files') destroy = mountFiles(root);
     else if (name === 'settings') destroy = mountSettings(root);
     else destroy = mountOverview(root);
+    if (navigating) playMotion(root, [
+      { clipPath: 'polygon(100% 0, 100% 0, 100% 100%, 100% 100%)' },
+      { clipPath: 'polygon(90% 0, 100% 0, 100% 100%, 100% 100%)', offset: 0.2 },
+      { clipPath: 'polygon(0 0, 100% 0, 100% 100%, 0 100%)' },
+    ], 360);
   }
   paintChrome();
 }
@@ -147,11 +154,8 @@ function onTelemetryChange(ev: Event) {
 
 export function boot() {
   wireDialog();
-  document.querySelector('#theme')?.addEventListener('click', () => {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = next;
-    localStorage.setItem('theme', next);
-  });
+  const theme = document.querySelector('#theme');
+  if (theme instanceof HTMLButtonElement) wireTheme(theme);
   document.querySelector('#telemetry')?.addEventListener('click', onTelemetryClick);
   document.querySelector('#telemetry')?.addEventListener('change', onTelemetryChange);
   store.subscribe(() => {

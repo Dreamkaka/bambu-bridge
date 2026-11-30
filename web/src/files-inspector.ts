@@ -44,7 +44,14 @@ export function inspector(dock: HTMLElement, drawer: HTMLDialogElement, alive: (
     place();
     if (file) updateControls();
   }
-  function close() { file = null; ctx = null; clearPreview(); render(); }
+  function close() {
+    file = null;
+    ctx = null;
+    clearPreview();
+    // Keep the closed drawer's contents in place for its native exit transition.
+    if (drawer.open && !wide.matches) drawer.close();
+    else render();
+  }
   async function onClick(e: MouseEvent) {
     const op = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-inspect-act]')?.dataset.inspectAct : undefined;
     if (!op || !file || !ctx || !alive()) return;
@@ -78,7 +85,7 @@ export function inspector(dock: HTMLElement, drawer: HTMLDialogElement, alive: (
   const life = new AbortController();
   box.addEventListener('click', onClick, { signal: life.signal });
   drawer.addEventListener('cancel', e => { e.preventDefault(); close(); }, { signal: life.signal });
-  wide.addEventListener('change', place, { signal: life.signal });
+  wide.addEventListener('change', render, { signal: life.signal });
   render();
   return {
     get file() { return file; },
