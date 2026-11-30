@@ -9,6 +9,7 @@ COPY CMakeLists.txt run.bat ./
 COPY include/ include/
 COPY src/ src/
 COPY packaging/ packaging/
+COPY skills/bambu-bridge-print/SKILL.md skills/bambu-bridge-print/SKILL.md
 RUN cmake -S . -B /build -DCMAKE_BUILD_TYPE=Release && \
     cmake --build /build --target bambu-bridge --parallel && \
     cp /usr/share/doc/libopenh264-dev/copyright /build/openh264-copyright.txt && \

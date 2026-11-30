@@ -71,6 +71,11 @@ Json handle_request(BambuBridge& bridge, const Json& request, bool* plugin_calle
     Json p = params ? *params : Json::object();
 
     try {
+        if (bridge.managed_slicing() &&
+            (m == "init_agent" || m == "create_agent" || m == "destroy_agent" ||
+             m == "set_country_code" || m == "set_config_dir" || m == "set_cert_file"))
+            return resp_err("managed_by_slicing_service");
+
         if (m == "load_plugin") return resp_ok(Json::object());
         if (m == "init_agent") {
             std::string err;

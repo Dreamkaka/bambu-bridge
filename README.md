@@ -184,6 +184,40 @@ H3C 的完整 `pushall` 上报里，喷嘴列表位于 `payload.print.device.noz
 
 使用 stdio 时，可在同一系统用户下复用先前 HTTP 登录的默认配置目录；只有登录时指定过自定义目录或非默认区域，才需要在 stdio 参数中沿用。完整参数见 [API 文档](docs/API.md#mcpstdio)。
 
+#### 可选：切片与提交打印
+
+在 Bridge 主机准备 Python 3.10+、Bambu Studio CLI 和**同一版本**的 `resources/profiles`。分发包仅附带 `bambu_slice.py` 与 [Agent Skill](skills/bambu-bridge-print/SKILL.md)，不安装 Python/Studio。Linux 需提供 Studio 可用的显示环境（如 `xvfb-run -a`）；容器默认不启用。
+
+配置文件为 UTF-8 JSON，路径使用绝对路径。示例（把序列号、机型、路径和 LAN 配置换成实际值）：
+
+```json
+{
+  "python": "/usr/bin/python3",
+  "helper": "/opt/bambu-bridge/bambu_slice.py",
+  "studio": "/opt/BambuStudio/bambu-studio",
+  "profiles": "/opt/BambuStudio/resources/profiles",
+  "inbox": "/srv/bambu/inbox",
+  "allow_cloud_presets": false,
+  "printers": {
+    "MY_SERIAL": {
+      "machine": "Bambu Lab A1 mini 0.4 nozzle",
+      "cloud": true,
+      "lan": {"dev_ip": "192.0.2.10", "access_code_env": "BAMBU_LAN_CODE", "storage": "ftps"}
+    }
+  }
+}
+```
+
+可省略 `lan`；设 `cloud:false` 则须配置 `lan`。`machine` 是官方预设精确名称，绑定单喷嘴与实际流量类型。LAN 访问码由管理员在 Bridge 的运行环境设置，不写入 JSON。可选 `user_presets` 指向含 `process/`、`filament/` 的只读导出目录；`allow_cloud_presets` 独立控制当前已登录账号的私有预设同步。可选 `work_dir` 是已存在的私有目录；Windows 上如果包路径不能无损转成本机 ANSI，选择 ASCII 路径后重启。
+
+```sh
+bambu-bridge --plugin-dir <dir> --slicer-config <file> --http 8080 --no-stdio
+```
+
+HTTP 自动绑定回环，或使用 `--mcp` 替换 HTTP 参数。省略 `--slicer-config` 不探测且不注册切片工具。只将可信文件交接到 `inbox`：Studio 项目可带机器 G-code，不是单纯的几何文件；不要将该目录用作匿名上传。工具只接收相对路径，拒绝预切片的包。STL 必须显式选工艺、耗材和盘面；3MF 使用 `list_3mf_plates` 的原盘号并保留项目设置。
+
+作业和预设缓存仅留在当前进程；最多 8 个作业，`ready` 或终态保留 30 分钟。`sliced_job_status` 返回切片摘要，不验证实际装料或设备是否空闲。提交另需 `--mcp-enable-control`、匹配的插件和本次确认；Cloud 会上传打印包，LAN 不自动跨线。`submitted` 表示插件受理，尚不代表已开始打印；失败后先查设备，不自动重发。
+
 ---
 
 ## 方法清单（`method` → 功能）

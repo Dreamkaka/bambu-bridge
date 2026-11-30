@@ -8,3 +8,6 @@
 !src/**
 !packaging/
 !packaging/**
+!skills/
+!skills/bambu-bridge-print/
+!skills/bambu-bridge-print/SKILL.md

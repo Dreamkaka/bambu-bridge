@@ -247,6 +247,7 @@ int    g_http_port = 0;
 std::thread g_accept_thread;
 BambuBridge* g_bridge = nullptr;
 bool g_mcp_control = false;
+SlicingService* g_slicing = nullptr;
 std::atomic<bool> g_web_api{false};
 std::filesystem::path g_web_root;
 
@@ -506,8 +507,9 @@ void handle_mcp(sock_t s, const std::string& method, const Headers& headers, con
     const auto reject = [&](int status, const char* message, const char* extra = "") {
         send_response(s, status, "text/plain; charset=utf-8", message, true, extra);
     };
+    // Origin is optional for native clients, but a browser origin must match this Host exactly.
     if (!is_loopback_peer(s) || (host != ip && host != localhost) ||
-        (headers.count("origin") && origin != "http://" + ip && origin != "http://" + localhost))
+        (headers.count("origin") && (origin.substr(0, 7) != "http://" || origin.substr(7) != host)))
         return reject(403, "MCP requires a local peer, Host and Origin");
     if (method != "POST") return reject(405, "MCP accepts POST only", "Allow: POST\r\n");
     const auto version = header("mcp-protocol-version");
@@ -518,7 +520,7 @@ void handle_mcp(sock_t s, const std::string& method, const Headers& headers, con
         return reject(415, "MCP expects application/json");
     if (headers.count("accept") && !accepts_json(header("accept")))
         return reject(406, "MCP responses use application/json");
-    const auto response = dispatch_mcp_http(*g_bridge, body, g_mcp_control, g_running);
+    const auto response = dispatch_mcp_http(*g_bridge, body, g_mcp_control, g_running, g_slicing);
     send_response(s, response.empty() ? 202 : 200, "application/json", response, true);
 }
 
@@ -1071,15 +1073,18 @@ std::string build_login_url(const std::string& host_in, int port, const std::str
     return host + "/sign-in?&from=studio&source=portal&to=" + enc(callback);
 }
 
-bool start_http_server(BambuBridge& bridge, int port, bool mcp_control, bool loopback_only, bool web_api) {
+bool start_http_server(BambuBridge& bridge, int port, bool mcp_control, bool loopback_only, bool web_api,
+                       SlicingService* slicing) {
     std::string err;
-    g_listen = make_listen(port, loopback_only || web_api, &err);
+    const bool bind_local = loopback_only || web_api || slicing;
+    g_listen = make_listen(port, bind_local, &err);
     if (!g_listen) { std::fprintf(stderr, "[http] %s\n", err.c_str()); return false; }
 
     g_web_api = web_api;
     g_web_root.clear();
     if (web_api) locate_web_root();
     g_mcp_control = mcp_control;
+    g_slicing = slicing;
     g_bridge = &bridge;
     g_http_port = port;
     static HttpEventSink sink;
@@ -1133,7 +1138,7 @@ bool start_http_server(BambuBridge& bridge, int port, bool mcp_control, bool loo
         stop_http_server();
         return false;
     }
-    std::fprintf(stdout, "[http] listening on %s:%d\n", (loopback_only || web_api) ? "127.0.0.1" : "0.0.0.0", port);
+    std::fprintf(stdout, "[http] listening on %s:%d\n", bind_local ? "127.0.0.1" : "0.0.0.0", port);
     std::fprintf(stdout, "[mcp] Streamable HTTP: http://127.0.0.1:%d/mcp\n", port);
     std::fflush(stdout);
     return true;
@@ -1157,6 +1162,7 @@ void stop_http_server() {
         g_ws_events = {};
         g_sse_events = {};
     }
+    g_slicing = nullptr;
     g_bridge = nullptr;
 }
 

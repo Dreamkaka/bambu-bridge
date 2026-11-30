@@ -47,6 +47,9 @@ add_executable(bambu-bridge
     src/rpc_handler.cpp
     src/stdio_transport.cpp
     src/mcp_stdio.cpp
+    src/slicing.cpp
+    src/slicing_runtime.cpp
+    src/slicing_files.cpp
     src/http_server.cpp
     src/http_web_api.cpp
     src/http_websocket.cpp
@@ -57,7 +60,7 @@ target_include_directories(bambu-bridge PRIVATE include src)
 
 if(WIN32)
     target_compile_definitions(bambu-bridge PRIVATE _WIN32_WINNT=0x0601 _CRT_SECURE_NO_WARNINGS NOMINMAX)
-    target_link_libraries(bambu-bridge PRIVATE ws2_32)
+    target_link_libraries(bambu-bridge PRIVATE ws2_32 bcrypt advapi32 shell32)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(bambu-bridge PRIVATE Threads::Threads)
@@ -75,6 +78,9 @@ add_executable(bambu-bridge-self-test
     src/rpc_handler.cpp
     src/stdio_transport.cpp
     src/mcp_stdio.cpp
+    src/slicing.cpp
+    src/slicing_runtime.cpp
+    src/slicing_files.cpp
     src/http_server.cpp
     src/http_web_api.cpp
     src/http_websocket.cpp
@@ -83,7 +89,7 @@ add_executable(bambu-bridge-self-test
 target_include_directories(bambu-bridge-self-test PRIVATE include src)
 if(WIN32)
     target_compile_definitions(bambu-bridge-self-test PRIVATE _WIN32_WINNT=0x0601 _CRT_SECURE_NO_WARNINGS NOMINMAX)
-    target_link_libraries(bambu-bridge-self-test PRIVATE ws2_32)
+    target_link_libraries(bambu-bridge-self-test PRIVATE ws2_32 bcrypt advapi32)
 else()
     target_link_libraries(bambu-bridge-self-test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 endif()

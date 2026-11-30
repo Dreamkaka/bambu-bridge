@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <fstream>
 #include <filesystem>
+#include <iterator>
 #include <random>
 
 #if defined(_WIN32)
@@ -153,6 +154,33 @@ Json normalize_change_user(const Json& input) {
         return out;
     }
     return input;
+}
+
+using PresetFields = std::map<std::string, std::string>;
+using PresetKey = std::pair<std::string, std::string>; // type and setting_id
+
+const std::string& preset_field(const PresetFields& fields, const char* key) {
+    static const std::string empty;
+    const auto it = fields.find(key);
+    return it != fields.end() ? it->second : empty;
+}
+
+bool slicing_preset_type(std::string_view type) {
+    return type == "print" || type == "filament";
+}
+
+bool has_preset_options(const PresetFields& fields) {
+    // A failed per-preset download can still leave envelope-only metadata in the drain.
+    constexpr std::string_view metadata[] = {
+        "version", "name", "type", "setting_id", "base_id", "updated_time", "update_time",
+        "user_id", "inherits", "include", "from", "filament_id", "public", "nickname",
+        "code", "instantiation", "description", "is_custom_defined", "url",
+    };
+    for (const auto& field : fields) {
+        if (std::find(std::begin(metadata), std::end(metadata), field.first) == std::end(metadata))
+            return true;
+    }
+    return false;
 }
 
 PrintParams decode_print_params(const Json& j) {
@@ -392,13 +420,128 @@ bool BambuBridge::is_user_login() const {
     return fn_is_user_login(agent_);
 }
 int BambuBridge::user_logout(bool request) {
+    std::lock_guard<std::mutex> account_lock(slicing_account_mutex_);
+    std::lock_guard<std::shared_mutex> mutation_lock(slicing_account_mutation_mutex_);
     if (!has_agent() || !fn_user_logout) return BAMBU_NETWORK_ERR_INVALID_HANDLE;
+    // Invalidate before the plugin call, even if its eventual error leaves a partial change.
+    slicing_session_generation_.fetch_add(1);
     return fn_user_logout(agent_, request);
 }
 std::string BambuBridge::get_user_id() {
     if (!has_agent() || !fn_get_user_id) return {};
     return fn_get_user_id(agent_);
 }
+
+std::string BambuBridge::slicing_user_unlocked() {
+    return is_user_login() ? get_user_id() : std::string{};
+}
+
+std::string BambuBridge::slicing_user() {
+    std::shared_lock<std::shared_mutex> lock(slicing_account_mutation_mutex_, std::try_to_lock);
+    return lock ? slicing_user_unlocked() : std::string{};
+}
+
+bool BambuBridge::supports_cloud_presets() const {
+    return has_agent() && fn_get_user_presets && (fn_get_setting_list2 || fn_get_setting_list);
+}
+
+int BambuBridge::fetch_cloud_presets(const std::string& bundle_version, std::string_view expected_user,
+                                     Json* rows, std::function<bool()> cancelled, bool* account_changed) {
+    if (account_changed) *account_changed = false;
+    if (!rows) return BAMBU_NETWORK_ERR_INVALID_HANDLE;
+    *rows = Json::array();
+
+    std::lock_guard<std::mutex> account_lock(slicing_account_mutex_);
+    if (!supports_cloud_presets()) return BAMBU_NETWORK_ERR_INVALID_HANDLE;
+    if (bundle_version.empty()) return BAMBU_NETWORK_ERR_INVALID_RESULT;
+
+    constexpr int account_mismatch = -2;
+    const auto mismatch = [&] {
+        if (account_changed) *account_changed = true;
+        return account_mismatch;
+    };
+    if (expected_user.empty() || slicing_user_unlocked() != expected_user) return mismatch();
+    const auto is_cancelled = [&] { return cancelled && cancelled(); };
+    if (is_cancelled()) return BAMBU_NETWORK_ERR_CANCELED;
+
+    struct PresetRow {
+        std::string name;
+        const PresetFields* detail = nullptr;
+        bool seen_detail = false;
+    };
+    std::map<PresetKey, PresetRow> catalogue;
+    bool duplicate_id = false;
+    const bool has_catalogue = fn_get_setting_list2 != nullptr;
+    const auto check = [&](PresetFields fields) {
+        const auto type = fields.find("type");
+        const auto id = fields.find("setting_id");
+        const auto name = fields.find("name");
+        if (type == fields.end() || type->second.empty()) return false;
+        const bool download = slicing_preset_type(type->second);
+        if (id != fields.end() && !id->second.empty()) {
+            if (!catalogue.try_emplace(PresetKey{std::move(type->second), std::move(id->second)},
+                                       PresetRow{name != fields.end() ? std::move(name->second) : std::string{}}).second)
+                duplicate_id = true;
+        }
+        return download;
+    };
+
+    std::map<std::string, PresetFields> drained;
+    int result = has_catalogue
+        ? fn_get_setting_list2(agent_, bundle_version, check, [](int) {}, is_cancelled)
+        : fn_get_setting_list(agent_, bundle_version, [](int) {}, is_cancelled);
+    if (result == BAMBU_NETWORK_SUCCESS)
+        result = fn_get_user_presets(agent_, &drained);
+    if (slicing_user_unlocked() != expected_user) return mismatch();
+    if (result != BAMBU_NETWORK_SUCCESS)
+        return !account_changed && result == account_mismatch ? BAMBU_NETWORK_ERR_INVALID_RESULT : result;
+    if (is_cancelled()) return BAMBU_NETWORK_ERR_CANCELED;
+    if (duplicate_id) return BAMBU_NETWORK_ERR_INVALID_RESULT;
+
+    // The plugin's by-name map can overwrite a different row, even across preset types.
+    // Only attach detail to the catalogue item with the same type and ID.
+    for (const auto& [drain_name, fields] : drained) {
+        const auto& type = preset_field(fields, "type");
+        const auto& id = preset_field(fields, "setting_id");
+        if (!slicing_preset_type(type) || id.empty()) continue;
+        const auto& owner = preset_field(fields, "user_id");
+        if (!owner.empty() && owner != expected_user) continue;
+        PresetKey key{type, id};
+        auto entry = catalogue.find(key);
+        if (entry == catalogue.end()) {
+            if (has_catalogue) continue;
+            const auto& name = preset_field(fields, "name");
+            if (name.empty() && drain_name.empty()) continue;
+            entry = catalogue.try_emplace(std::move(key), PresetRow{name.empty() ? drain_name : name}).first;
+        }
+        auto& row = entry->second;
+        if (!row.seen_detail && has_preset_options(fields))
+            row.detail = &fields;
+        else
+            row.detail = nullptr;
+        row.seen_detail = true;
+    }
+
+    rows->arr.reserve(catalogue.size());
+    for (const auto& [key, preset] : catalogue) {
+        const auto& [type, id] = key;
+        if (!slicing_preset_type(type) || preset.name.empty()) continue;
+        Json row = Json::object();
+        row.set("id", Json::s(id));
+        row.set("type", Json::s(type));
+        row.set("name", Json::s(preset.name));
+        if (preset.detail) {
+            Json values = Json::object();
+            values.obj.reserve(preset.detail->size());
+            for (const auto& [field, value] : *preset.detail)
+                if (field != "user_id") values.obj.emplace_back(field, Json::s(value));
+            row.set("values", std::move(values));
+        }
+        rows->arr.push_back(std::move(row));
+    }
+    return BAMBU_NETWORK_SUCCESS;
+}
+
 std::string BambuBridge::get_user_name() {
     if (!has_agent() || !fn_get_user_name) return {};
     return fn_get_user_name(agent_);
@@ -464,12 +607,18 @@ std::string BambuBridge::get_studio_info_url() {
 }
 
 int BambuBridge::change_user(const std::string& user_info) {
-    if (!has_agent() || !fn_change_user) return BAMBU_NETWORK_ERR_INVALID_HANDLE;
     std::string payload = user_info;
     Json parsed;
     if (json_parse(user_info, &parsed))
         payload = json_dump(normalize_change_user(parsed));
-    int r = fn_change_user(agent_, payload);
+    int r;
+    {
+        std::lock_guard<std::mutex> account_lock(slicing_account_mutex_);
+        std::lock_guard<std::shared_mutex> mutation_lock(slicing_account_mutation_mutex_);
+        if (!has_agent() || !fn_change_user) return BAMBU_NETWORK_ERR_INVALID_HANDLE;
+        slicing_session_generation_.fetch_add(1);
+        r = fn_change_user(agent_, payload);
+    }
     if (r == BAMBU_NETWORK_SUCCESS) after_login();
     return r;
 }
@@ -871,6 +1020,30 @@ int BambuBridge::get_camera_url_for_golive(const std::string& dev_id, const std:
     return BAMBU_NETWORK_SUCCESS;
 }
 
+bool BambuBridge::supports_print(bool lan) const {
+    return has_agent() && (lan ? fn_start_local_print != nullptr : fn_start_print != nullptr);
+}
+
+int BambuBridge::submit_sliced_package(bool lan, const Json& params, std::string_view expected_user,
+                                       std::function<bool()> cancelled, bool* account_changed,
+                                       std::optional<std::uint64_t> expected_generation) {
+    if (account_changed) *account_changed = false;
+
+    // Hold the account transaction lock across readiness and submission, but leave the
+    // separate identity-read guard free while the plugin performs synchronous I/O.
+    std::lock_guard<std::mutex> account_lock(slicing_account_mutex_);
+    if ((!lan && expected_user.empty()) ||
+        (expected_generation && *expected_generation != slicing_session_generation()) ||
+        (!expected_user.empty() && slicing_user_unlocked() != expected_user)) {
+        if (account_changed) *account_changed = true;
+        return -2;
+    }
+    if (!supports_print(lan)) return BAMBU_NETWORK_ERR_INVALID_HANDLE;
+    if (cancelled && cancelled()) return BAMBU_NETWORK_ERR_CANCELED;
+    if (lan) return start_local_print(params, {}, std::move(cancelled));
+    return start_print(params, {}, std::move(cancelled));
+}
+
 int BambuBridge::start_print(const Json& params_json, std::function<void(int, std::string)> update_cb,
                              std::function<bool()> cancel_cb) {
     if (!has_agent() || !fn_start_print) return BAMBU_NETWORK_ERR_INVALID_HANDLE;
@@ -1214,6 +1387,9 @@ bool BambuBridge::resolve_symbols(std::string* err) {
     fn_build_login_info             = load_sym<func_build_login_info>(S("bambu_network_build_login_info"));
     fn_set_server_callback          = load_sym<func_set_server_callback>(S("bambu_network_set_server_callback"));
     fn_set_extra_http_header        = load_sym<func_set_extra_http_header>(S("bambu_network_set_extra_http_header"));
+    fn_get_setting_list2            = load_sym<func_get_setting_list2>(S("bambu_network_get_setting_list2"));
+    fn_get_setting_list             = fn_get_setting_list2 ? nullptr : load_sym<func_get_setting_list>(S("bambu_network_get_setting_list"));
+    fn_get_user_presets             = load_sym<func_get_user_presets>(S("bambu_network_get_user_presets"));
     fn_get_user_print_info          = load_sym<func_get_user_print_info>(S("bambu_network_get_user_print_info"));
     fn_get_my_token                 = load_sym<func_get_my_token>(S("bambu_network_get_my_token"));
     fn_get_my_profile               = load_sym<func_get_my_profile>(S("bambu_network_get_my_profile"));

@@ -56,6 +56,10 @@ def bundle(target, executable, output, notices, cached_wheel=None):
         shutil.copyfile(HERE / 'obn.conf', plugins / 'obn.conf')
         exe = stage / ('bambu-bridge.exe' if platform == 'win' else 'bambu-bridge')
         shutil.copy2(executable, exe)
+        shutil.copyfile(HERE / 'bambu_slice.py', stage / 'bambu_slice.py')
+        skill = Path('skills/bambu-bridge-print/SKILL.md')
+        (stage / skill).parent.mkdir(parents=True)
+        shutil.copyfile(HERE.parent / skill, stage / skill)
         if platform == 'win':
             shutil.copyfile(HERE.parent / 'run.bat', stage / 'run.bat')
         else:

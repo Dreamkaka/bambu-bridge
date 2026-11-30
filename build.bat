@@ -30,8 +30,8 @@ echo [build] %CXX% -std=c++17 -> %OUT%
     src\main.cpp src\bridge.cpp src\plugin_loader.cpp src\json.cpp ^
     src\rpc_handler.cpp src\stdio_transport.cpp src\http_server.cpp src\camera_stream.cpp ^
     src\http_web_api.cpp src\http_websocket.cpp ^
-    src\mcp_stdio.cpp ^
-    "%CODEC_PREFIX%\lib\libopenh264.a" "%CODEC_PREFIX%\lib\libjpeg.a" -lws2_32 ^
+    src\mcp_stdio.cpp src\slicing.cpp src\slicing_runtime.cpp src\slicing_files.cpp ^
+    "%CODEC_PREFIX%\lib\libopenh264.a" "%CODEC_PREFIX%\lib\libjpeg.a" -lws2_32 -lbcrypt -ladvapi32 -lshell32 ^
     -o %OUT%
 
 if errorlevel 1 ( echo [build] FAILED & exit /b 1 )

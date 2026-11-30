@@ -218,6 +218,7 @@ typedef int (*func_get_user_presets)(void* agent, std::map<std::string, std::map
 typedef std::string (*func_request_setting_id)(void* agent, std::string name, std::map<std::string, std::string>* values_map, unsigned int* http_code);
 typedef int (*func_put_setting)(void* agent, std::string setting_id, std::string name, std::map<std::string, std::string>* values_map, unsigned int* http_code);
 typedef int (*func_get_setting_list)(void* agent, std::string bundle_version, ProgressFn pro_fn, WasCancelledFn cancel_fn);
+typedef int (*func_get_setting_list2)(void* agent, std::string bundle_version, CheckFn chk_fn, ProgressFn pro_fn, WasCancelledFn cancel_fn);
 typedef int (*func_delete_setting)(void* agent, std::string setting_id);
 typedef std::string (*func_get_studio_info_url)(void* agent);
 typedef int (*func_set_extra_http_header)(void* agent, std::map<std::string, std::string> extra_headers);

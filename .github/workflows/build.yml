@@ -39,6 +39,12 @@ jobs:
           python3 tests/web_api.py build/bambu-bridge build/test-plugin
           python3 tests/printer_files.py build/bambu-bridge build/test-plugin
 
+      - name: Test MCP slicing and submission without a printer
+        run: |
+          mkdir -p build/slicing-test-plugin
+          g++ -std=c++17 -fPIC -shared -pthread -DBAMBU_TEST_SLICING -Iinclude tests/cloud_fixture.cpp -o build/slicing-test-plugin/libbambu_networking.so
+          python3 tests/slicing.py build/bambu-bridge build/slicing-test-plugin
+
       # --- Smoke test: CLI help works ---
       - name: Smoke test CLI
         run: |
@@ -85,7 +91,8 @@ jobs:
       - name: Build with MSVC (CMake)
         run: |
           cmake -S . -B build_msvc -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
-          cmake --build build_msvc --config Release --target bambu-bridge
+          cmake --build build_msvc --config Release --target bambu-bridge bambu-bridge-self-test
+          .\build_msvc\Release\bambu-bridge-self-test.exe
 
       - name: Include codec notices
         run: |

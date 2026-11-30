@@ -32,12 +32,16 @@
 
 namespace bambu {
 
+class SlicingService;
+
 // Start the HTTP server on the given port and run the accept loop on a new
 // thread.  Returns false if the socket could not be bound.
 // On Linux/macOS call init_sockets() (no-op) before this.
 int http_listen_port();
 std::string build_login_url(const std::string& host, int port, const std::string& locale = "zh-CN");
-bool start_http_server(BambuBridge& bridge, int port, bool mcp_control, bool loopback_only, bool web_api);
+// A non-null slicing service requires loopback and must outlive stop_http_server().
+bool start_http_server(BambuBridge& bridge, int port, bool mcp_control, bool loopback_only, bool web_api,
+                       SlicingService* slicing);
 
 // Stop the server and join its thread.
 void stop_http_server();

@@ -15,6 +15,7 @@
 #include "bridge.hpp"
 #include "json.hpp"
 #include "rpc_handler.hpp"
+#include "slicing_runtime.hpp"
 
 #include <cstdio>
 #include <string>
@@ -138,7 +139,15 @@ static void test_bridge_safe_calls() {
     CHECK(true, "bridge safe calls do not crash");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    // The integration fixture supplies an executable Python and a helper that
+    // starts a descendant, then blocks. Use a short internal deadline here.
+    if (argc == 5 && std::strcmp(argv[1], "--slicer-runner-test") == 0) {
+        const std::atomic<bool> cancelled{false};
+        return run_slicer_helper(std::filesystem::u8path(argv[2]), std::filesystem::u8path(argv[3]),
+            std::filesystem::u8path(argv[4]), "slice", {},
+            std::chrono::steady_clock::now() + std::chrono::seconds(2), cancelled) == SlicerExit::timeout ? 0 : 1;
+    }
     std::fprintf(stdout, "bambu-bridge self-test\n");
     test_json_roundtrip();
     test_rpc_unknown_method();

@@ -2,6 +2,11 @@
 #include "bambu_abi.hpp"
 #include <mutex>
 #include <string_view>
+#ifdef BAMBU_TEST_SLICING
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#endif
 
 #ifdef _WIN32
 #define EXPORT extern "C" __declspec(dllexport)
@@ -18,6 +23,9 @@ struct Peer {
     bool connected = false;
     unsigned sends = 0;
     unsigned commands = 0;
+#ifdef BAMBU_TEST_SLICING
+    std::string config_dir;
+#endif
 };
 
 constexpr auto temperature = R"({"print":{"command":"push_status","nozzle_temper":215},"system":{"command":"ignored"}})";
@@ -181,8 +189,94 @@ EXPORT int bambu_network_disconnect_printer(void* p) {
 }
 
 // The test reads this counter via legacy status; the Web API must not expose it.
+#ifdef BAMBU_TEST_SLICING
+using PresetValues = std::map<std::string, std::string>;
+using PresetRows = std::map<std::string, PresetValues>;
+
+EXPORT std::string bambu_network_get_version() { return "02.08.04.99"; }
+EXPORT int bambu_network_set_config_dir(void* p, std::string path) {
+    static_cast<Peer*>(p)->config_dir = std::move(path);
+    return 0;
+}
+
+static int verify_print(void* p, const PrintParams& job, bool lan) {
+    const auto route = lan ? "lan" : "cloud";
+    const std::filesystem::path path(job.filename);
+    const auto file_name = path.filename().string();
+    const auto name = "bridge-" + file_name.substr(0, 32);
+    std::ofstream ledger(std::filesystem::path(static_cast<Peer*>(p)->config_dir) / "fixture-submits.txt",
+                         std::ios::app);
+    ledger << route << ' ' << job.dev_id << ' ' << job.plate_index << ' ' << job.task_name << '\n';
+    std::ifstream file(job.filename, std::ios::binary);
+    std::string bytes{std::istreambuf_iterator<char>(file), {}};
+    if (!ledger || !path.is_absolute() || file_name.size() != 42 || file_name.substr(32) != ".gcode.3mf" ||
+        job.filename != job.config_filename || job.project_name != name || job.task_name != name ||
+        job.preset_name != name + "_plate_" + std::to_string(job.plate_index) ||
+        job.connection_type != route || bytes.rfind("PK\x03\x04", 0) != 0 ||
+        bytes.find("Metadata/plate_" + std::to_string(job.plate_index) + ".gcode") == std::string::npos ||
+        !job.task_bed_type.empty() || !job.task_bed_leveling) return -43;
+    if (lan) {
+        if (job.dev_ip != "192.0.2.10" || job.username != "bblp" || job.password != "offline-fixture-access" ||
+            !job.use_ssl_for_ftp || !job.use_ssl_for_mqtt || job.try_emmc_print || !job.ftp_folder.empty()) return -44;
+    } else if (!job.dev_ip.empty() || !job.username.empty() || !job.password.empty()) return -45;
+    if (job.plate_index == 2) {
+        if (!job.task_use_ams || job.ams_mapping != "[2,-1,5]" ||
+            job.ams_mapping2 != R"([{"ams_id":0,"slot_id":2},{"ams_id":255,"slot_id":0},{"ams_id":1,"slot_id":1}])") return -46;
+    } else if (job.task_use_ams || !job.ams_mapping.empty() || !job.ams_mapping2.empty()) return -47;
+    if (job.dev_id == "fail-print") return -26;
+    if (job.dev_id == "fail-lan") return -2;
+    return 0;
+}
+
+EXPORT int bambu_network_start_print(void* p, PrintParams job, OnUpdateStatusFn, WasCancelledFn cancel, OnWaitFn) {
+    return cancel() ? -48 : verify_print(p, job, false);
+}
+
+EXPORT int bambu_network_start_local_print(void* p, PrintParams job, OnUpdateStatusFn, WasCancelledFn cancel) {
+    return cancel() ? -48 : verify_print(p, job, true);
+}
+
+EXPORT std::string bambu_network_get_user_id(void* p) {
+    auto& peer = *static_cast<Peer*>(p);
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    return peer.logged_in ? "fixture-user" : "";
+}
+EXPORT int bambu_network_user_logout(void* p, bool) {
+    auto& peer = *static_cast<Peer*>(p);
+    std::lock_guard<std::mutex> lock(peer.mutex);
+    peer.logged_in = false;
+    return 0;
+}
+
+EXPORT int bambu_network_get_setting_list2(void* p, std::string version, CheckFn check,
+                                           ProgressFn, WasCancelledFn cancelled) {
+    if (version != "01.02.03.04" || !bambu_network_is_user_login(p) || cancelled()) return -41;
+    if (!check({{"type", "print"}, {"name", "Standard"}, {"setting_id", "process-main"}}) ||
+        !check({{"type", "filament"}, {"name", "Private PLA"}, {"setting_id", "filament-main"}}) ||
+        !check({{"type", "print"}, {"name", "Envelope Only"}, {"setting_id", "metadata"}}) ||
+        !check({{"type", "print"}, {"name", "Colliding"}, {"setting_id", "overwritten"}}) ||
+        !check({{"type", "filament"}, {"name", "Colliding"}, {"setting_id", "surviving"}}) ||
+        check({{"type", "printer"}, {"name", "Ignored machine"}, {"setting_id", "machine"}})) return -42;
+    return 0;
+}
+
+EXPORT int bambu_network_get_user_presets(void*, PresetRows* rows) {
+    *rows = {{"Standard", {{"type", "print"}, {"name", "Standard"}, {"setting_id", "process-main"},
+                           {"base_id", "fixture-process"}, {"layer_height", "0.12"},
+                           {"compatible_printers", "\"Fixture 0.4 nozzle\";\"Other; printer\""},
+                           {"notes", "raw;serialization"}, {"user_id", "fixture-user"}}},
+             {"Private PLA", {{"type", "filament"}, {"name", "Private PLA"}, {"setting_id", "filament-main"},
+                              {"base_id", "fixture-filament"}, {"nozzle_temperature", "222"}}},
+             {"Envelope Only", {{"type", "print"}, {"name", "Envelope Only"}, {"setting_id", "metadata"},
+                                {"base_id", "fixture-process"}, {"user_id", "fixture-user"}}},
+             {"Colliding", {{"type", "filament"}, {"name", "Colliding"}, {"setting_id", "surviving"},
+                            {"base_id", "fixture-filament"}, {"nozzle_temperature", "224"}}}};
+    return 0;
+}
+#else
 EXPORT std::string bambu_network_get_user_id(void* p) {
     auto& peer = *static_cast<Peer*>(p);
     std::lock_guard<std::mutex> lock(peer.mutex);
     return std::to_string(peer.commands);
 }
+#endif

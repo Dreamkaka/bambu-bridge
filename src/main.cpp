@@ -1,10 +1,8 @@
 #include "bridge.hpp"
-#include "plugin_loader.hpp"
 #include "stdio_transport.hpp"
 #include "mcp_stdio.hpp"
 #include "http_server.hpp"
-#include "rpc_handler.hpp"
-#include "json.hpp"
+#include "slicing.hpp"
 
 #include <cstdio>
 #include <charconv>
@@ -14,7 +12,14 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <memory>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#include <filesystem>
+#endif
 
 using namespace bambu;
 
@@ -37,9 +42,54 @@ void usage(const char* prog) {
         "  --stdio                  Enable stdio JSON-RPC mode (default: enabled if --http not given)\n"
         "  --no-stdio               Disable stdio JSON-RPC mode\n"
         "  --mcp                   Serve MCP over stdio instead of HTTP/legacy stdio\n"
-        "  --mcp-enable-control    Expose print controls and file deletion in MCP mode\n"
+        "  --mcp-enable-control    Expose print controls, sliced print submission and file deletion in MCP mode\n"
+        "  --slicer-config <JSON>   Enable local MCP slicing (implies --http-loopback for HTTP)\n"
         "  --help                   Show this help\n",
         prog);
+}
+
+std::string slicer_config_filename(int index, const char* arg) {
+#ifdef _WIN32
+    (void)arg;
+    int count = 0;
+    auto* values = CommandLineToArgvW(GetCommandLineW(), &count);
+    std::unique_ptr<wchar_t*, decltype(&LocalFree)> guard(values, LocalFree);
+    if (!values || index >= count) return {};
+    try { return std::filesystem::path(values[index]).u8string(); }
+    catch (...) { return {}; }
+#else
+    (void)index;
+    return arg;
+#endif
+}
+
+// Handlers only request a stop; main owns transport and service teardown.
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> shutdown_requested{false};
+
+void request_shutdown(int) {
+    shutdown_requested.store(true, std::memory_order_relaxed);
+}
+
+#ifdef _WIN32
+BOOL WINAPI console_shutdown(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    request_shutdown(SIGINT);
+    return TRUE;
+}
+#endif
+
+bool install_shutdown_handlers() {
+#ifdef _WIN32
+    return std::signal(SIGTERM, request_shutdown) != SIG_ERR &&
+           (GetConsoleCP() == 0 || SetConsoleCtrlHandler(console_shutdown, TRUE));
+#else
+    struct sigaction action{};
+    action.sa_handler = request_shutdown;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGINT, &action, nullptr) == 0 && sigaction(SIGTERM, &action, nullptr) == 0;
+#endif
 }
 
 } // namespace
@@ -55,6 +105,8 @@ int main(int argc, char** argv) {
     const char* legacy_http_arg = nullptr;
     bool use_mcp = false;
     bool mcp_control = false;
+    const char* slicer_config = nullptr;
+    int slicer_config_index = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -79,18 +131,24 @@ int main(int argc, char** argv) {
         else if (a == "--no-stdio") { use_stdio = false; }
         else if (a == "--mcp") use_mcp = true;
         else if (a == "--mcp-enable-control") mcp_control = true;
+        else if (a == "--slicer-config") {
+            slicer_config = next("--slicer-config");
+            if (!slicer_config) return 1;
+            slicer_config_index = i;
+        }
         else if (a == "--help") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); usage(argv[0]); return 1; }
     }
 
-    if (web_api) {
+    if (web_api || (slicer_config && !use_mcp)) {
         if (final_http_arg) {
             const auto end = final_http_arg + std::strlen(final_http_arg);
             const auto parsed = std::from_chars(final_http_arg, end, http_port);
             if (parsed.ec != std::errc{} || parsed.ptr != end) http_port = 0;
         }
         if (http_port < 1 || http_port > 65535) {
-            std::fprintf(stderr, "[bridge] --web-api requires --http with a port from 1 to 65535\n");
+            std::fprintf(stderr, "[bridge] %s requires --http with a port from 1 to 65535\n",
+                         web_api ? "--web-api" : "--slicer-config outside MCP stdio");
             return 1;
         }
     } else if (legacy_http_arg) {
@@ -120,6 +178,7 @@ int main(int argc, char** argv) {
     if (!init_sockets()) { std::fprintf(stderr, "[bridge] socket init failed\n"); return 1; }
 
     BambuBridge bridge;
+    SlicingService slicing(bridge);
 
     std::string err;
     if (!bridge.load_plugin(cfg, &err)) {
@@ -140,9 +199,21 @@ int main(int argc, char** argv) {
     std::fprintf(stdout, "[bridge] agent ready, host=%s\n", bridge.get_host_for_login().c_str());
     std::fflush(stdout);
 
+    const bool graceful_http = slicer_config && http_port > 0 && !use_stdio;
+    if (graceful_http && !install_shutdown_handlers()) {
+        std::fprintf(stderr, "[bridge] could not install shutdown handlers\n");
+        return 1;
+    }
+
+    if (slicer_config && !slicing.configure(slicer_config_filename(slicer_config_index, slicer_config), &err)) {
+        std::fprintf(stderr, "[bridge] slicer configuration failed: %s\n", err.c_str());
+        return 1;
+    }
+    auto* active_slicing = slicer_config ? &slicing : nullptr;
+
     // Start HTTP on a background thread (runs alongside stdio, if enabled).
-    if (http_port > 0) {
-        if (!start_http_server(bridge, http_port, mcp_control, http_loopback || web_api, web_api)) {
+    if (http_port > 0 && !shutdown_requested.load(std::memory_order_relaxed)) {
+        if (!start_http_server(bridge, http_port, mcp_control, http_loopback || active_slicing, web_api, active_slicing)) {
             std::fprintf(stderr, "[bridge] failed to start HTTP server on port %d\n", http_port);
             return 1;
         }
@@ -150,19 +221,22 @@ int main(int argc, char** argv) {
 
     int exit_code = 0;
     if (use_mcp) {
-        if (!run_mcp_stdio(bridge, mcp_output.get(), mcp_control)) exit_code = 1;
+        if (!run_mcp_stdio(bridge, mcp_output.get(), mcp_control, active_slicing)) exit_code = 1;
     } else if (use_stdio) {
         // stdio loop owns the main thread; HTTP, if any, runs in background.
         run_stdio(bridge);
     } else if (http_port > 0) {
         // HTTP only: keep the process alive.
-        while (true) std::this_thread::sleep_for(std::chrono::seconds(3600));
+        const auto interval = graceful_http ? std::chrono::milliseconds(100) : std::chrono::hours(1);
+        while (!shutdown_requested.load(std::memory_order_relaxed)) std::this_thread::sleep_for(interval);
     } else {
         std::fprintf(stderr, "[bridge] no transport enabled\n");
         return 1;
     }
 
+    // Drain requests before shutting down the worker and its underlying agent.
     stop_http_server();
+    slicing.shutdown();
     bridge.destroy_agent();
     return exit_code;
 }

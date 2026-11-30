@@ -44,6 +44,9 @@ echo "[build] $CXX -std=$STD -> $OUT"
     src/rpc_handler.cpp \
     src/stdio_transport.cpp \
     src/mcp_stdio.cpp \
+    src/slicing.cpp \
+    src/slicing_runtime.cpp \
+    src/slicing_files.cpp \
     src/http_server.cpp \
     src/http_web_api.cpp \
     src/http_websocket.cpp \

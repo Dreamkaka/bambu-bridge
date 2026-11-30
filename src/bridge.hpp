@@ -8,10 +8,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <condition_variable>
 #include <queue>
 #include <thread>
 #include <atomic>
+#include <cstdint>
+#include <string_view>
+#include <optional>
 
 #include "plugin_loader.hpp"
 #include "bambu_abi.hpp"
@@ -108,6 +112,15 @@ public:
     int  change_user(const std::string& user_info);
     int  login_with_ticket(const std::string& ticket, std::string* err);
 
+    bool supports_cloud_presets() const;
+    // Internal cache identity. Empty when unavailable or an account mutation is in progress.
+    std::string slicing_user();
+    std::uint64_t slicing_session_generation() const { return slicing_session_generation_.load(); }
+    // Row values are private. -2 denotes a session mismatch unless account_changed is
+    // provided, in which case that flag disambiguates a raw plugin -2.
+    int fetch_cloud_presets(const std::string& bundle_version, std::string_view expected_user,
+                            Json* rows, std::function<bool()> cancelled, bool* account_changed = nullptr);
+
     int  start_subscribe(const std::string& module);
     int  stop_subscribe(const std::string& module);
     int  add_subscribe(const std::vector<std::string>& dev_list);
@@ -134,6 +147,14 @@ public:
     int  get_camera_url(const std::string& dev_id, std::string* url);
     int  get_camera_url_for_golive(const std::string& dev_id, const std::string& sdev_id, std::string* url);
     std::string plugin_dir() const { return plugin_dir_; }
+
+    void set_managed_slicing(bool managed) { managed_slicing_.store(managed); }
+    bool managed_slicing() const { return managed_slicing_.load(); }
+    bool supports_print(bool lan) const;
+    // Only an identity mismatch sets account_changed, including a same-user session change.
+    int submit_sliced_package(bool lan, const Json& params, std::string_view expected_user,
+                              std::function<bool()> cancelled, bool* account_changed,
+                              std::optional<std::uint64_t> expected_generation = std::nullopt);
 
     int  start_print(const Json& params_json, std::function<void(int, std::string)> update_cb,
                      std::function<bool()> cancel_cb);
@@ -179,6 +200,7 @@ private:
     void queue_on_main(std::function<void()> fn);
     void apply_studio_http_headers();
     std::string find_cert_folder() const;
+    std::string slicing_user_unlocked();
     int  after_login();
     void note_printer_msg(const std::string& dev_id, const std::string& source, const std::string& msg);
     static std::string parse_printer_id(const std::string& topic);
@@ -200,6 +222,14 @@ private:
     std::string log_dir_;
     std::string cert_folder_;
     std::string cert_filename_;
+
+    std::atomic<bool> managed_slicing_{false};
+
+    // Serialize preset transactions and sliced submissions with plugin account mutations.
+    std::mutex slicing_account_mutex_;
+    // Background transactions do not hold this, so identity reads don't wait for their I/O.
+    std::shared_mutex slicing_account_mutation_mutex_;
+    std::atomic<std::uint64_t> slicing_session_generation_{0};
 
     std::mutex dispatch_mtx_;
     std::condition_variable dispatch_cv_;
@@ -273,6 +303,9 @@ private:
     func_build_login_info             fn_build_login_info             = nullptr;
     func_set_server_callback          fn_set_server_callback          = nullptr;
     func_set_extra_http_header        fn_set_extra_http_header        = nullptr;
+    func_get_setting_list2            fn_get_setting_list2            = nullptr;
+    func_get_setting_list             fn_get_setting_list             = nullptr;
+    func_get_user_presets             fn_get_user_presets             = nullptr;
     func_get_user_print_info          fn_get_user_print_info          = nullptr;
     func_get_my_token                 fn_get_my_token                 = nullptr;
     func_get_my_profile               fn_get_my_profile               = nullptr;

@@ -4,23 +4,21 @@
 #include "json.hpp"
 #include "rpc_handler.hpp"
 #include "http_web_api.hpp"
+#include "slicing.hpp"
+#include "slicing_runtime.hpp"
 
 #include <cmath>
-#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
-#ifdef _WIN32
-#  include <random>
-#endif
 #include <string_view>
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
 #  include <io.h>
-#  include <fcntl.h>
 #else
 #  include <unistd.h>
 #endif
@@ -77,6 +75,39 @@ constexpr Tool tools[] = {
     {"stop_print", "stop", "Cancel the active print. Ask the user to confirm before calling.", Args::printer, true},
 };
 
+enum class SlicingToolKind { presets, refresh, plates, slice, status, submit };
+struct SlicingTool {
+    SlicingToolKind kind;
+    const char* name;
+    const char* description;
+    bool read_only;
+};
+constexpr SlicingTool slicing_tools[] = {
+    {SlicingToolKind::presets, "list_slicer_presets",
+     "List compatible slicer preset choices and print routes for a configured printer. "
+     "The source filter describes presets, not the route for a print.", true},
+    {SlicingToolKind::refresh, "refresh_slicer_presets",
+     "Start a background refresh of the signed-in account's private slicer presets. "
+     "Check list_slicer_presets for the outcome.", false},
+    {SlicingToolKind::plates, "list_3mf_plates",
+     "Inspect an unsliced Bambu Studio project in the trusted inbox and list its original plate numbers.", true},
+    {SlicingToolKind::slice, "slice_model",
+     "Slice a trusted inbox STL or unsliced Bambu Studio project for a configured printer. "
+     "Poll sliced_job_status for the selected plate's result; this does not print.", false},
+    {SlicingToolKind::status, "sliced_job_status", "Read the current state and available summary of a slicing job.", true},
+    {SlicingToolKind::submit, "submit_sliced_print",
+     "Upload and start a print on a physical printer. A cloud submission uploads the user's model to Bambu Cloud. "
+     "Show the user the target printer, model, plate number and bed type, materials and slot assignments, and "
+     "the selected route, then obtain explicit confirmation before calling. Do not retry on another route.", false},
+};
+
+bool slicing_tool_visible(SlicingToolKind kind, const SlicingService* slicing, bool enable_control) {
+    if (!slicing || !slicing->configured()) return false;
+    if (kind == SlicingToolKind::refresh) return slicing->supports_refresh();
+    if (kind == SlicingToolKind::submit) return enable_control && slicing->supports_submit();
+    return true;
+}
+
 struct Field { const char* name; const char* description; };
 constexpr Field printer_fields[] = {
     {"dev_id", "Printer serial number."},
@@ -105,6 +136,12 @@ void for_fields(Args args, Fn fn) {
     if (args == Args::camera) for (const auto& field : camera_fields) fn(field);
 }
 
+Json strings(std::initializer_list<const char*> values) {
+    auto result = Json::array();
+    for (const auto* value : values) result.arr.push_back(Json::s(value));
+    return result;
+}
+
 Json storage_schema(FileOperation operation) {
     auto props = Json::object(), required = Json::array();
     auto add = [&](const char* key, const char* kind, const char* desc, bool needed = false) -> Json& {
@@ -112,16 +149,11 @@ Json storage_schema(FileOperation operation) {
         props.set(key, Json::object().set("type", Json::s(kind)).set("description", Json::s(desc)));
         return *props.find(key);
     };
-    auto choices = [](std::initializer_list<const char*> values) {
-        auto result = Json::array();
-        for (const auto* value : values) result.arr.push_back(Json::s(value));
-        return result;
-    };
     add("dev_id", "string", "Printer serial number.", true).set("pattern", Json::s("^[A-Za-z0-9_-]{1,64}$"));
     add("source", "string", "Cloud uses the signed-in account; LAN requires dev_ip and password.", true)
-        .set("enum", choices({"cloud", "lan"}));
-    add("storage", "string", "Printer storage volume.", true).set("enum", choices({"external", "internal"}));
-    add("type", "string", "File category.", true).set("enum", choices({"model", "timelapse", "video"}));
+        .set("enum", strings({"cloud", "lan"}));
+    add("storage", "string", "Printer storage volume.", true).set("enum", strings({"external", "internal"}));
+    add("type", "string", "File category.", true).set("enum", strings({"model", "timelapse", "video"}));
     add("dev_ip", "string", "Printer IPv4 address for LAN only.");
     add("password", "string", "LAN access code; do not include it in user-visible responses.");
     if (operation != FileOperation::list) {
@@ -141,14 +173,102 @@ Json storage_schema(FileOperation operation) {
           .set("required", std::move(required)).set("additionalProperties", Json::boolean(false));
     if (operation != FileOperation::list) {
         auto refs = Json::array();
-        refs.arr.push_back(Json::object().set("required", choices({"path"})));
-        refs.arr.push_back(Json::object().set("required", choices({"name"})));
+        refs.arr.push_back(Json::object().set("required", strings({"path"})));
+        refs.arr.push_back(Json::object().set("required", strings({"name"})));
         schema.set("oneOf", std::move(refs));
     }
     return schema;
 }
 
-Json list_tools(bool enable_control) {
+Json slicing_schema(SlicingToolKind kind) {
+    auto props = Json::object(), required = Json::array(), schema = Json::object();
+    auto add = [&](const char* key, const char* type, const char* desc, bool needed = false) -> Json& {
+        if (needed) required.arr.push_back(Json::s(key));
+        props.set(key, Json::object().set("type", Json::s(type)).set("description", Json::s(desc)));
+        return *props.find(key);
+    };
+    const auto dev_id = [&] {
+        add("dev_id", "string", "Configured printer serial number.", true)
+            .set("pattern", Json::s("^[A-Za-z0-9_-]{1,64}$"));
+    };
+    const auto job_id = [&] {
+        add("job_id", "string", "Job ID returned by slice_model.", true)
+            .set("pattern", Json::s("^[a-f0-9]{32}$"));
+    };
+    constexpr auto relative_path = R"(^(?:(?!\.{1,2}[/\\])[^:/\\\x00-\x1f\x7f]+[/\\])*[^:/\\\x00-\x1f\x7f]+$)";
+    constexpr auto project_suffix = R"((?:^|[/\\])(?![^/\\]*\.[gG][cC][oO][dD][eE]\.3[mM][fF]$)[^/\\]+\.3[mM][fF]$)";
+    constexpr auto stl_suffix = R"((?:^|[/\\])[^/\\]+\.[sS][tT][lL]$)";
+    constexpr auto clean_string = R"(^[^\x00-\x1f\x7f]+$)";
+    switch (kind) {
+    case SlicingToolKind::presets:
+        dev_id();
+        add("source", "string", "Filter by preset source, not by print route.")
+            .set("enum", strings({"official", "local", "cloud"}));
+        add("kind", "string", "Filter by preset kind.").set("enum", strings({"process", "filament"}));
+        add("offset", "integer", "Non-negative safe integer; use next_offset when returned.")
+            .set("minimum", Json::n(0)).set("default", Json::n(0));
+        break;
+    case SlicingToolKind::refresh:
+        break;
+    case SlicingToolKind::plates: {
+        dev_id();
+        auto project = Json::array();
+        project.arr.push_back(Json::object().set("pattern", Json::s(project_suffix)));
+        add("model", "string", "Relative path to an unsliced .3mf project in the trusted inbox.", true)
+            .set("maxLength", Json::n(4096)).set("pattern", Json::s(relative_path))
+            .set("allOf", std::move(project));
+        break;
+    }
+    case SlicingToolKind::slice: {
+        dev_id();
+        add("model", "string", "Relative path to a trusted .stl or an unsliced Bambu Studio .3mf in the inbox.", true)
+            .set("maxLength", Json::n(4096)).set("pattern", Json::s(relative_path));
+        add("plate", "integer", "Original 1-based project plate number. For STL, omit or set to 1.")
+            .set("minimum", Json::n(1)).set("maximum", Json::n(256));
+        add("process_preset_id", "string", "STL only: an exact available process ID from list_slicer_presets.")
+            .set("pattern", Json::s(clean_string));
+        add("filament_preset_id", "string", "STL only: an exact available filament ID from list_slicer_presets.")
+            .set("pattern", Json::s(clean_string));
+        add("bed_type", "string", "STL only: the actual Studio bed type, not auto.")
+            .set("pattern", Json::s(clean_string)).set("not", Json::object().set("const", Json::s("auto")));
+        auto stl = Json::object(), project = Json::object();
+        stl.set("required", strings({"process_preset_id", "filament_preset_id", "bed_type"}))
+            .set("properties", Json::object()
+                .set("model", Json::object().set("pattern", Json::s(stl_suffix)))
+                .set("plate", Json::object().set("const", Json::n(1)).set("default", Json::n(1))));
+        project.set("required", strings({"plate"})).set("properties", Json::object()
+            .set("model", Json::object().set("pattern", Json::s(project_suffix)))
+            .set("process_preset_id", Json::boolean(false)).set("filament_preset_id", Json::boolean(false))
+            .set("bed_type", Json::boolean(false)));
+        auto branches = Json::array();
+        branches.arr.push_back(std::move(stl));
+        branches.arr.push_back(std::move(project));
+        schema.set("oneOf", std::move(branches));
+        break;
+    }
+    case SlicingToolKind::status:
+        job_id();
+        break;
+    case SlicingToolKind::submit:
+        job_id();
+        add("source", "string", "Print route; cloud uploads the model, LAN sends it to the printer on the local network.", true)
+            .set("enum", strings({"cloud", "lan"}));
+        add("confirm", "boolean", "Set true only after the user has explicitly confirmed this print.", true)
+            .set("const", Json::boolean(true));
+        add("ams_slots", "object", "Map every 1-based filament ID on this plate to a distinct 0-based AMS slot. "
+            "Omit only to use an external spool when the sole filament has ID 1.")
+            .set("propertyNames", Json::object().set("pattern", Json::s("^(?:[1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$")))
+            .set("minProperties", Json::n(1)).set("maxProperties", Json::n(16))
+            .set("additionalProperties", Json::object().set("type", Json::s("integer"))
+                .set("minimum", Json::n(0)).set("maximum", Json::n(15)));
+        break;
+    }
+    schema.set("type", Json::s("object")).set("properties", std::move(props))
+          .set("required", std::move(required)).set("additionalProperties", Json::boolean(false));
+    return schema;
+}
+
+Json list_tools(bool enable_control, const SlicingService* slicing) {
     auto list = Json::array();
     for (const auto& tool : tools) {
         if (tool.control && !enable_control) continue;
@@ -176,6 +296,16 @@ Json list_tools(bool enable_control) {
         list.arr.push_back(Json::object().set("name", Json::s(tool.name))
                                         .set("description", Json::s(tool.description))
                                         .set("inputSchema", std::move(input)).set("annotations", std::move(hints)));
+    }
+    for (const auto& tool : slicing_tools) {
+        if (!slicing_tool_visible(tool.kind, slicing, enable_control)) continue;
+        const bool submit = tool.kind == SlicingToolKind::submit;
+        auto hints = Json::object();
+        hints.set("readOnlyHint", Json::boolean(tool.read_only))
+            .set("destructiveHint", Json::boolean(submit)).set("openWorldHint", Json::boolean(true));
+        if (submit) hints.set("idempotentHint", Json::boolean(true));
+        list.arr.push_back(Json::object().set("name", Json::s(tool.name)).set("description", Json::s(tool.description))
+            .set("inputSchema", slicing_schema(tool.kind)).set("annotations", std::move(hints)));
     }
     return Json::object().set("tools", std::move(list));
 }
@@ -231,22 +361,6 @@ Json snapshot(BambuBridge& bridge, const Json& args) {
 
 namespace fs = std::filesystem;
 
-fs::path create_download_dir() {
-    const auto base = fs::temp_directory_path();
-#ifdef _WIN32
-    std::random_device random;
-    for (int i = 0; i < 8; ++i) {
-        auto dir = base / ("bambu-bridge-" + std::to_string(random()) + "-" + std::to_string(random()));
-        if (fs::create_directory(dir)) return dir;
-    }
-    return {};
-#else
-    auto pattern = (base / "bambu-bridge-XXXXXX").native();
-    if (!mkdtemp(pattern.data())) return {};
-    return fs::path(std::move(pattern));
-#endif
-}
-
 struct LocalDownload {
     fs::path directory, path;
     std::ofstream stream;
@@ -264,7 +378,7 @@ struct LocalDownload {
 
     bool append(std::string_view filename, std::string_view bytes) {
         if (!stream.is_open()) {
-            directory = create_download_dir();
+            directory = create_private_temp_dir();
             if (directory.empty()) { failed = true; return false; }
             name = filename;
             // The printer's filename is display data, never a writable host path.
@@ -372,7 +486,7 @@ Json rpc_error(const Json& id, int code, const char* message) {
 enum class State { fresh, initializing, ready, stateless };
 
 Json dispatch(BambuBridge& bridge, const Json& request, State& state, bool enable_control,
-              const std::atomic<bool>& running) {
+              const std::atomic<bool>& running, SlicingService* slicing) {
     const auto* id = request.find("id");
     const auto* method = request.find("method");
     const auto* params = request.find("params");
@@ -406,11 +520,29 @@ Json dispatch(BambuBridge& bridge, const Json& request, State& state, bool enabl
     }
     if (state != State::ready && state != State::stateless)
         return rpc_error(*id, -32002, "Server not initialized");
-    if (name == "tools/list") return envelope(*id).set("result", list_tools(enable_control));
+    if (name == "tools/list") return envelope(*id).set("result", list_tools(enable_control, slicing));
     if (name != "tools/call") return rpc_error(*id, -32601, "Method not found");
     const auto tool_name = params ? string_view(params->find("name")) : std::string_view{};
     const auto* args = params ? params->find("arguments") : nullptr;
-    if (tool_name.empty() || (args && args->kind != Json::Object))
+    if (tool_name.empty())
+        return rpc_error(*id, -32602, "Expected a tool name and optional arguments object");
+    for (const auto& tool : slicing_tools) {
+        if (tool_name != tool.name) continue;
+        if (!slicing_tool_visible(tool.kind, slicing, enable_control))
+            return rpc_error(*id, -32602, "Unknown tool");
+        if (!running) return envelope(*id).set("result", text_result(R"({"error":"slicer_unavailable"})", true));
+        const auto empty = Json::object();
+        auto result = envelope(*id);
+        try {
+            bool failed = false;
+            const auto response = slicing->call(tool_name, args ? *args : empty, &failed, enable_control);
+            result.set("result", text_result(json_dump(response), failed));
+        } catch (...) {
+            result.set("result", text_result(R"({"error":"workspace_error"})", true));
+        }
+        return result;
+    }
+    if (args && args->kind != Json::Object)
         return rpc_error(*id, -32602, "Expected a tool name and optional arguments object");
     for (const auto& tool : tools) {
         if (tool_name != tool.name || (tool.control && !enable_control)) continue;
@@ -433,22 +565,22 @@ bool supports_mcp_http_version(std::string_view version) {
 }
 
 std::string dispatch_mcp_http(BambuBridge& bridge, const std::string& body, bool enable_control,
-                              const std::atomic<bool>& running) {
+                              const std::atomic<bool>& running, SlicingService* slicing) {
     State state = State::stateless;
     Json request;
-    auto reply = json_parse(body, &request) ? dispatch(bridge, request, state, enable_control, running)
+    auto reply = json_parse(body, &request) ? dispatch(bridge, request, state, enable_control, running, slicing)
                                            : rpc_error(Json::null(), -32700, "Parse error");
     return reply.kind == Json::Null ? std::string{} : json_dump(reply);
 }
 
-bool run_mcp_stdio(BambuBridge& bridge, std::FILE* output, bool enable_control) {
+bool run_mcp_stdio(BambuBridge& bridge, std::FILE* output, bool enable_control, SlicingService* slicing) {
     State state = State::fresh;
     const std::atomic<bool> running{true};
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
         Json request;
-        auto reply = json_parse(line, &request) ? dispatch(bridge, request, state, enable_control, running)
+        auto reply = json_parse(line, &request) ? dispatch(bridge, request, state, enable_control, running, slicing)
                                                 : rpc_error(Json::null(), -32700, "Parse error");
         if (reply.kind == Json::Null) continue;
         const auto data = json_dump(reply);
