@@ -285,6 +285,118 @@ const char* helper_error(const Json& reply) {
     return nullptr;
 }
 
+struct AmsSlot {
+    std::string type, color, filament_id;
+};
+
+std::string rgb(std::string_view color, bool rgba = false) {
+    if (!color.empty() && color.front() == '#') color.remove_prefix(1);
+    if ((color.size() != 6 && !(rgba && color.size() == 8)) ||
+        color.find_first_not_of("0123456789abcdefABCDEF") != color.npos) return {};
+    std::string result = "#";
+    for (char c : color.substr(0, 6)) result += c >= 'a' && c <= 'f' ? c - 'a' + 'A' : c;
+    return result;
+}
+
+bool material_text(std::string_view value) {
+    return !value.empty() && value.size() <= 64 && clean(value) && value.find_first_not_of(' ') != value.npos;
+}
+
+bool same_type(std::string_view a, std::string_view b) {
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; };
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+        [&](char x, char y) { return lower(x) == lower(y); });
+}
+
+std::optional<int> ams_index(const Json* value, int max) {
+    if (integer(value, 0, max)) return static_cast<int>(value->num);
+    if (value && value->kind == Json::String && value->str.size() == 1 &&
+        value->str[0] >= '0' && value->str[0] <= '0' + max) return value->str[0] - '0';
+    return {};
+}
+
+using AmsInventory = std::map<int, AmsSlot>;
+
+bool manual_ams(const Json& inventory, AmsInventory& slots) {
+    if (inventory.kind != Json::Array || inventory.arr.size() > 16) return false;
+    for (const auto& row : inventory.arr) {
+        const auto* slot = row.find("slot");
+        const auto& type = str(row, "type");
+        auto color = rgb(str(row, "color"));
+        const auto& id = str(row, "filament_id");
+        if (!keys(row, {"slot", "type", "color", "filament_id"}) || !integer(slot, 0, 15) ||
+            !material_text(type) || (row.find("color") && color.empty()) ||
+            (row.find("filament_id") && !material_text(id)) ||
+            !slots.emplace(static_cast<int>(slot->num), AmsSlot{type, std::move(color), id}).second) return false;
+    }
+    return true;
+}
+
+bool reported_ams(const Json& report, AmsInventory& slots) {
+    const auto* print = get(report, "print", Json::Object);
+    const auto* ams = print ? get(*print, "ams", Json::Object) : nullptr;
+    const auto* units = ams ? get(*ams, "ams", Json::Array) : nullptr;
+    if (!units) return false;
+    unsigned occupied = 0;
+    bool has_mask = false;
+    if (const auto& bits = str(*ams, "tray_exist_bits"); !bits.empty() && bits.size() <= 8) {
+        has_mask = true;
+        for (char c : bits) {
+            unsigned digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+                             c >= 'A' && c <= 'F' ? c - 'A' + 10 : 16;
+            if (digit == 16) { has_mask = false; break; }
+            occupied = (occupied << 4) | digit;
+        }
+    }
+    std::set<int> seen;
+    for (const auto& unit : units->arr) {
+        auto index = ams_index(unit.find("id"), 3);
+        const auto* trays = get(unit, "tray", Json::Array);
+        if (!index || !trays) continue;
+        for (const auto& tray : trays->arr) {
+            auto tray_id = ams_index(tray.find("id"), 3);
+            if (!tray_id) continue;
+            const int slot = *index * 4 + *tray_id;
+            if (!seen.insert(slot).second) return false;
+            if (has_mask && !(occupied & (1u << slot))) continue;
+            const auto& type = str(tray, "tray_type");
+            if (!material_text(type)) continue;
+            const auto& id = str(tray, "tray_info_idx");
+            slots.emplace(slot, AmsSlot{type, rgb(str(tray, "tray_color"), true), material_text(id) ? id : ""});
+        }
+    }
+    return true;
+}
+
+Json material_matches(const Json& materials, const AmsInventory& slots) {
+    auto matches = Json::array();
+    for (const auto& material : materials.arr) {
+        auto row = material;
+        auto candidates = Json::array();
+        const auto color = rgb(str(material, "color"), true);
+        const auto& id = str(material, "filament_id");
+        for (const auto& [slot, loaded] : slots) {
+            if (!same_type(str(material, "type"), loaded.type)) continue;
+            const char* profile = id.empty() || loaded.filament_id.empty() ? "unknown" :
+                id == loaded.filament_id ? "same" : "different";
+            const char* shade = color.empty() || loaded.color.empty() ? "unknown" :
+                color == loaded.color ? "same" : "different";
+            candidates.arr.push_back(Json::object().set("slot", Json::n(slot))
+                .set("profile_match", Json::s(profile)).set("color_match", Json::s(shade)));
+        }
+        // Prefer a known same profile, then an unknown profile, then a known
+        // different one. Color breaks ties but never substitutes for material.
+        const auto score = [](const Json& candidate) {
+            const auto rank = [](const std::string& match) { return match == "same" ? 0 : match == "unknown" ? 1 : 2; };
+            return std::make_tuple(rank(str(candidate, "profile_match")), rank(str(candidate, "color_match")),
+                                   candidate.find("slot")->num);
+        };
+        std::sort(candidates.arr.begin(), candidates.arr.end(), [&](const Json& a, const Json& b) { return score(a) < score(b); });
+        matches.arr.push_back(row.set("candidates", std::move(candidates)));
+    }
+    return matches;
+}
+
 bool valid_preview(const Json& result) {
     if (!keys(result, {"bed_type", "materials", "estimated_seconds", "filament_grams"}) ||
         str(result, "bed_type").empty() || !clean(str(result, "bed_type"))) return false;
@@ -293,7 +405,9 @@ bool valid_preview(const Json& result) {
     double previous = 0;
     for (const auto& row : materials->arr) {
         const auto* id = row.find("id");
-        if (!keys(row, {"id", "type", "color"}) || !integer(id, previous + 1, 255) ||
+        if (!keys(row, {"id", "type", "color", "filament_id"}) || !integer(id, previous + 1, 255) ||
+            (row.find("filament_id") && (!get(row, "filament_id", Json::String) ||
+             !clean(str(row, "filament_id")) || str(row, "filament_id").size() > 64)) ||
             str(row, "type").empty() || !clean(str(row, "type")) ||
             (row.find("color") && (!get(row, "color", Json::String) || !clean(str(row, "color"))))) return false;
         previous = id->num;
@@ -810,6 +924,83 @@ Json SlicingService::call(std::string_view tool, const Json& args, bool* error, 
             job.state = "submitting";
             job.expires = Clock::time_point::max();
             return response;
+        }
+        if (tool == "match_slicer_ams") {
+            const bool by_job = args.find("job_id") != nullptr;
+            const auto* inventory = args.find("inventory");
+            if (!keys(args, {"job_id", "dev_id", "inventory"}) || (by_job == (args.find("dev_id") != nullptr)) ||
+                (by_job ? !job_id_valid(str(args, "job_id")) : !dev_id_valid(str(args, "dev_id"))))
+                return fail("invalid_arguments");
+            AmsInventory slots;
+            if (inventory && !manual_ams(*inventory, slots)) return fail("invalid_arguments");
+            const auto account = (!inventory || p.allow_cloud) ? active_account(bridge_) : Account{};
+            auto dev = str(args, "dev_id");
+            Account owner;
+            Json materials = Json::array();
+            if (by_job) {
+                std::lock_guard<std::mutex> lock(p.mutex);
+                p.expire();
+                const auto job = p.jobs.find(str(args, "job_id"));
+                if (job == p.jobs.end()) return fail("job_not_found");
+                owner = job->second.owner;
+                if (owner && (!(owner == account) || owner.generation != bridge_.slicing_session_generation()))
+                    return fail("job_not_found");
+                if (job->second.state != "ready") return fail("job_not_ready");
+                dev = job->second.dev_id;
+                materials = *job->second.preview.find("materials");
+            }
+            const auto printer = p.printers.find(dev);
+            if (printer == p.printers.end()) return fail("unknown_printer");
+            if (!inventory) {
+                if (!printer->second.cloud) return fail("ams_inventory_required");
+                if (!account) return fail("not_logged_in");
+                const auto snapshot = bridge_.printer_command(dev,
+                    R"({"pushing":{"sequence_id":"0","command":"pushall","version":1,"push_target":1}})", false);
+                if (!(account == active_account(bridge_))) return fail("account_changed");
+                Json report;
+                if (snapshot.code || snapshot.timed_out || snapshot.source != "cloud" ||
+                    !json_parse(snapshot.msg, &report, true) || !reported_ams(report, slots))
+                    return fail("ams_status_unavailable");
+            }
+            auto slot_list = Json::array();
+            auto matches = material_matches(materials, slots);
+            std::map<std::string_view, Json> presets_by_id;
+            for (const auto& entry : slots)
+                if (!entry.second.filament_id.empty()) presets_by_id.try_emplace(entry.second.filament_id, Json::array());
+            {
+                std::lock_guard<std::mutex> lock(p.mutex);
+                if ((owner || !inventory) && account.generation != bridge_.slicing_session_generation())
+                    return fail("account_changed");
+                const bool cloud_visible = account && account == p.cloud_account &&
+                    account.generation == bridge_.slicing_session_generation();
+                auto collect = [&](const Json& catalog) {
+                    for (const auto& preset : catalog.arr) {
+                        if (str(preset, "kind") != "filament") continue;
+                        const auto* config = get(preset, "config", Json::Object);
+                        if (!config) continue;
+                        const auto it = presets_by_id.find(str(*config, "filament_id"));
+                        if (it != presets_by_id.end() && compatible(*config, printer->second.machine))
+                            it->second.arr.push_back(Json::s(str(preset, "id")));
+                    }
+                };
+                if (!presets_by_id.empty()) {
+                    collect(*p.catalog.find("presets"));
+                    if (cloud_visible) collect(p.cloud_presets);
+                }
+                for (const auto& [slot, loaded] : slots) {
+                    auto row = Json::object().set("slot", Json::n(slot)).set("type", Json::s(loaded.type));
+                    if (!loaded.color.empty()) row.set("color", Json::s(loaded.color));
+                    if (!loaded.filament_id.empty()) row.set("filament_id", Json::s(loaded.filament_id));
+                    const auto it = presets_by_id.find(loaded.filament_id);
+                    row.set("preset_ids", it != presets_by_id.end() ? it->second : Json::array());
+                    slot_list.arr.push_back(std::move(row));
+                }
+            }
+            auto result = Json::object().set("dev_id", Json::s(dev))
+                .set("inventory_source", Json::s(inventory ? "provided" : "cloud_report"))
+                .set("slots", std::move(slot_list));
+            if (by_job) result.set("job_id", *args.find("job_id")).set("materials", std::move(matches));
+            return result;
         }
         if (tool == "sliced_job_status") {
             if (!keys(args, {"job_id"}) || !job_id_valid(str(args, "job_id"))) return fail("invalid_arguments");

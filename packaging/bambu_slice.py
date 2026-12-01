@@ -839,6 +839,9 @@ def _material_summary(node, count):
         kind = filament.get('type')
         _require(index not in materials and _valid_name(kind))
         material = {'id': index, 'type': kind}
+        filament_id = filament.get('tray_info_idx')
+        if filament_id and len(filament_id) <= 64 and _valid_name(filament_id):
+            material['filament_id'] = filament_id
         color = filament.get('color')
         if color is not None:
             _require(_valid_name(color))

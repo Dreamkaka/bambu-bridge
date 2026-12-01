@@ -75,7 +75,7 @@ constexpr Tool tools[] = {
     {"stop_print", "stop", "Cancel the active print. Ask the user to confirm before calling.", Args::printer, true},
 };
 
-enum class SlicingToolKind { presets, refresh, plates, slice, status, submit };
+enum class SlicingToolKind { presets, refresh, plates, slice, status, ams, submit };
 struct SlicingTool {
     SlicingToolKind kind;
     const char* name;
@@ -95,6 +95,9 @@ constexpr SlicingTool slicing_tools[] = {
      "Slice a trusted inbox STL or unsliced Bambu Studio project for a configured printer. "
      "Poll sliced_job_status for the selected plate's result; this does not print.", false},
     {SlicingToolKind::status, "sliced_job_status", "Read the current state and available summary of a slicing job.", true},
+    {SlicingToolKind::ams, "match_slicer_ams",
+     "Suggest compatible filament presets for loaded AMS spools, or compare a ready job's model colors to AMS slots. "
+     "Reads a cloud report unless inventory is provided. Suggestions do not assign slots or authorize printing.", true},
     {SlicingToolKind::submit, "submit_sliced_print",
      "Upload and start a print on a physical printer. A cloud submission uploads the user's model to Bambu Cloud. "
      "Show the user the target printer, model, plate number and bed type, materials and slot assignments, and "
@@ -249,6 +252,25 @@ Json slicing_schema(SlicingToolKind kind) {
     case SlicingToolKind::status:
         job_id();
         break;
+    case SlicingToolKind::ams: {
+        dev_id();
+        job_id();
+        required = Json::array();
+        auto selectors = Json::array();
+        selectors.arr.push_back(Json::object().set("required", strings({"dev_id"})));
+        selectors.arr.push_back(Json::object().set("required", strings({"job_id"})));
+        schema.set("oneOf", std::move(selectors));
+        auto slot = Json::object().set("type", Json::s("integer")).set("minimum", Json::n(0)).set("maximum", Json::n(15));
+        auto type = Json::object().set("type", Json::s("string")).set("pattern", Json::s(clean_string)).set("maxLength", Json::n(64));
+        auto color = Json::object().set("type", Json::s("string")).set("pattern", Json::s("^#?[0-9a-fA-F]{6}$"));
+        auto fields = Json::object().set("slot", std::move(slot)).set("type", type)
+            .set("filament_id", std::move(type)).set("color", std::move(color));
+        add("inventory", "array", "User-verified loaded spools (0-based slots); required for LAN-only use.")
+            .set("maxItems", Json::n(16)).set("items", Json::object().set("type", Json::s("object"))
+                .set("required", strings({"slot", "type"})).set("properties", std::move(fields))
+                .set("additionalProperties", Json::boolean(false)));
+        break;
+    }
     case SlicingToolKind::submit:
         job_id();
         add("source", "string", "Print route; cloud uploads the model, LAN sends it to the printer on the local network.", true)

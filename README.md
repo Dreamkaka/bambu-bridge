@@ -218,6 +218,8 @@ HTTP 自动绑定回环，或使用 `--mcp` 替换 HTTP 参数。省略 `--slice
 
 作业和预设缓存仅留在当前进程；最多 8 个作业，`ready` 或终态保留 30 分钟。`sliced_job_status` 返回切片摘要，不验证实际装料或设备是否空闲。提交另需 `--mcp-enable-control`、匹配的插件和本次确认；Cloud 会上传打印包，LAN 不自动跨线。`submitted` 表示插件受理，尚不代表已开始打印；失败后先查设备，不自动重发。
 
+`match_slicer_ams({dev_id})` 可在切片前列出已装 AMS 料卷匹配的耗材预设；`match_slicer_ams({job_id})` 比较已切片模型的耗材和颜色与候选槽位。未传 `inventory` 时只读已登录、允许 Cloud 的设备报告；LAN-only 或无可用报告时可传用户核对的 `inventory:[{"slot":2,"type":"PLA","color":"#0000FF"}]`，颜色和 `filament_id` 可省略。结果是候选，不会更改切片文件、槽位设置或提交打印。确认时应说明拟用槽位的实际颜色、异色替换和缺料，不以同色代替材质检查。
+
 ---
 
 ## 方法清单（`method` → 功能）

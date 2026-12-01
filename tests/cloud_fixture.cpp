@@ -80,7 +80,13 @@ EXPORT int bambu_network_send_message(void* p, std::string id, std::string comma
         report = peer.report;
     }
     if (command.find(R"("command":"pushall")") != std::string::npos) {
+#ifdef BAMBU_TEST_SLICING
+        if (id == "online") {
+            report(id, R"({"print":{"command":"push_status","ams":{"tray_exist_bits":"2d","ams":[{"id":"0","tray":[{"id":"0","tray_type":"PETG","tray_color":"333333FF"},{"id":"1","tray_type":"PLA","tray_info_idx":"GFA00","tray_color":"333333FF"},{"id":"2","tray_type":"PLA","tray_info_idx":"GFA00","tray_color":"0000FFFF","tag_uid":"hidden-tag"},{"id":"3","tray_type":"PLA","tray_color":"333333FF"}]},{"id":"1","tray":[{"id":"1","tray_type":"PETG","tray_color":"333333FF"}]},{"id":"128","tray":[{"id":"0","tray_type":"PLA"}]}]}}})");
+        } else report(id, temperature);
+#else
         report(id, temperature);
+#endif
         report(id, R"({"print":{"command":"push_status","malformed":01}})");
         report(id, R"({"print":{"command":"push_status","nonfinite":1e999}})");
         report(id, "{\"print\":{\"command\":\"push_status\",\"invalid_utf8\":\"\xff\"}}");

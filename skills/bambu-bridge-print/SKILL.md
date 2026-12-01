@@ -20,7 +20,13 @@ compatibility: Requires a configured bambu-bridge MCP server with slicing enable
 1. `list_slicer_presets({dev_id})` 读取绑定的 `machine`、喷嘴和 `print_sources`。预设的 `source:cloud` 仅表示预设来源，不决定打印线路。
 2. STL：按 `kind` 和 `source` 筛选工艺、耗材，必要时跟随 `next_offset`。只选 `available:true` 的精确 ID，报告选中的两个 ID。向用户核对实际装料、喷嘴及实体盘面；不猜 PLA、默认预设或 `bed_type`。仅在用户要求私有预设、工具可用且已登录时调用 `refresh_slicer_presets({})`，再读 `list_slicer_presets` 的同步状态。直到找到可用的准确项才继续；同步失败或详情缺失时请管理员从 Studio 导出到 `user_presets`，不换成同名项。用显式 `process_preset_id`、`filament_preset_id`、`bed_type` 调用 `slice_model`；STL 固定第 1 盘。
 3. 项目 3MF：先 `list_3mf_plates({dev_id,model})`，使用返回的原盘号。用户指定名称时按唯一匹配的盘选择；没指定且只有一个盘可选该盘；多个盘时显示编号和名称，请用户选择。传 `slice_model({dev_id,model,plate})`，不传外部预设或盘型。它会重新检查项目并保留布局和设置。
-4. 保存 `job_id`，最多每 2 秒调用一次 `sliced_job_status({job_id})`，最长等 10 分钟。若超时，给出 ID 供继续查询，不重新切片。`slice_failed` 报结构化错误和可做的本机检查，不提交原文件。`ready` 才有该盘的结果；估算非模拟或硬件校验。仅要求切片、估价、用料或耗时时，在这里停止并报所需字段，不暗示已打印。
+4. 保存 `job_id`，最多每 2 秒调用一次 `sliced_job_status({job_id})`，最长等 10 分钟。若超时，给出 ID 供继续查询，不重新切片。`slice_failed` 报结构化错误和可做的本机检查，不提交原文件。`ready` 才有该盘的结果；估算非模拟或硬件校验。仅要求切片、估价、用料或颜色对应时，报所需字段（颜色对应见下文），不提交打印。
+
+### 用现有 AMS 耗材匹配模型颜色
+
+- 用户想用已装料时，STL 切片前可用 `match_slicer_ams({dev_id})` 读取已登录且允许 Cloud 的设备上报。`slots[*].preset_ids` 是型号 ID 与机型都匹配的候选；同一型号仍可能有官方和多份自定义预设，不替用户选。无候选时按实际料卷与用户核对预设，不由颜色推断型号。LAN-only 或没有可用上报时，请用户看打印机或 Studio，提供实际槽号、材质和颜色；用 `inventory:[{slot,type,color?,filament_id?}]` 做同样匹配，不请求访问码，也不走云端查询。
+- 切片到 `ready` 后，只要用户问颜色对应关系，或准备使用 AMS，就调用 `match_slicer_ams({job_id})`；选 LAN 时优先用用户核对的 `inventory`。若工具缺失或上报不可用，按 `materials` 与用户核对，标明未自动匹配。仅问用料或耗时且没问 AMS 时，不必读取设备。
+- 逐种说明「模型耗材 ID / 原色 → 候选槽位 / 实际料色」，明确哪些同色、哪些会改色、哪些没同类料或配方未知。例：模型白色 PLA → 槽 2 蓝色 PLA，该区域将打印成蓝色；黑色 PETG 若无同类料，保留为未匹配。不把色值未知当成同色，也不拿同色异材替代。有多个候选、型号不同或多个模型耗材指向同一槽时，请用户选定或换料。候选不是最终 `ams_slots`，不会改写模型或自动发起打印。
 
 ## 3. 选线路，展示摘要，等待确认
 

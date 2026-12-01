@@ -61,7 +61,8 @@ else:
     main=b'<model><metadata name="Application">BambuStudio-02.08.04.99</metadata><resources/></model>'
     materials=[(1,'PLA')]
     if marker == 'no-gcode': materials=[]
-fields = ''.join(f'<filament id="{i}" type="{material}" color="#333333"/>' for i,material in materials)
+fields = ''.join(f'<filament id="{i}" type="{material}" color="#333333" tray_info_idx="{fid}"/>'
+                 for i,material in materials for fid in ['GFA00' if material=='PLA' else 'GFG00'])
 with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
     z.writestr('3D/3dmodel.model',main)
     z.writestr('Metadata/project_settings.config',json.dumps(settings))
@@ -191,7 +192,7 @@ def fixtures(root):
 
 
 NEW_TOOLS = {'list_slicer_presets', 'refresh_slicer_presets', 'slice_model', 'list_3mf_plates',
-             'sliced_job_status', 'submit_sliced_print'}
+             'sliced_job_status', 'match_slicer_ams', 'submit_sliced_print'}
 OFFICIAL = ('official:process:Standard', 'official:filament:PLA')
 LOCAL = ('local:process:Standard', 'local:filament:Local PLA')
 CLOUD = ('cloud:process:process-main', 'cloud:filament:filament-main')
@@ -437,6 +438,22 @@ def main(binary, plugin):
             assert plates['plates']==[dict(plate=1,name='Plate 1',bed_type=BED),dict(plate=2,name='Deck',bed_type=COOL)]
             preview = wait_slice(c,call(c,'slice_model',dev_id='online',model='two-plates.3mf',plate=2))
             assert preview['filament_grams']==2.5 and preview['estimated_seconds']==20 and preview['plate']==2
+            loaded = call(c, 'match_slicer_ams', dev_id='online')
+            slots = {s['slot']:s for s in loaded['slots']}
+            assert loaded['inventory_source']=='cloud_report' and set(slots)=={0,2,3,5}, loaded
+            assert slots[2]['color']=='#0000FF' and OFFICIAL[1] in slots[2]['preset_ids'], slots
+            assert 'hidden-tag' not in json.dumps(loaded)
+            preview_matches = call(c, 'match_slicer_ams', job_id=preview['job_id'])['materials']
+            assert preview_matches[0]['candidates']==[
+                dict(slot=2,profile_match='same',color_match='different'),
+                dict(slot=3,profile_match='unknown',color_match='same')], preview_matches
+            assert [x['slot'] for x in preview_matches[1]['candidates']]==[0,5], preview_matches
+            call(c, 'match_slicer_ams', dev_id='lan-fixture', error='ams_inventory_required')
+            manual = call(c, 'match_slicer_ams', job_id=preview['job_id'],
+                          inventory=[dict(slot=5,type='PLA',color='#333333')])
+            assert manual['inventory_source']=='provided' and not manual['materials'][1]['candidates'], manual
+            call(c, 'match_slicer_ams', dev_id='online', inventory=[dict(slot=1,type='PLA')]*2,
+                 error='invalid_arguments')
             assert not host.submits()
             items = sync(c)
             for selected in (*LOCAL,*CLOUD,*OFFICIAL):
